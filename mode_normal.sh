@@ -1,12 +1,11 @@
-#!/bin/bash
-iptables -F
-iptables -t nat -F
-iptables -t mangle -F
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(dirname -- "$0")/anyone_routing.sh"
 
-# Einfaches NAT ohne Tunnel
-iptables -t nat -A POSTROUTING -o wlan0 -j MASQUERADE
-iptables -A FORWARD -i usb0 -o wlan0 -j ACCEPT
-iptables -A FORWARD -i wlan0 -o usb0 -m state --state RELATED,ESTABLISHED -j ACCEPT
-iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-
-echo default-on | sudo tee /sys/class/leds/default-on/trigger
+lock_routing
+initialize_state
+# Only this explicit action may opt the device into direct routing.
+apply_routing normal "$(kill_state)"
+write_state "$DESIRED" normal
+rm -f -- "$PENDING" "$VERIFIED"
+echo "Normal mode active."

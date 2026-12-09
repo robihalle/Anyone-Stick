@@ -1,0 +1,15 @@
+[Unit]
+Description=Restore the saved Anyone Stick privacy mode
+Requires=anyone-stick.service
+Wants=anon@default.service anyone-stick-circuit-manager.service
+After=anyone-stick.service anon@default.service anyone-stick-circuit-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/mode_privacy.sh --restore
+TimeoutStartSec=5min
+Restart=on-failure
+RestartSec=30s
+
+[Install]
+WantedBy=multi-user.target
