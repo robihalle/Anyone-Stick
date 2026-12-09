@@ -12,6 +12,9 @@ function _isoName(cc) {
 }
 import fs from "fs";
 import net from "net";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import * as Anyone from "@anyone-protocol/anyone-client";
 
@@ -21,7 +24,7 @@ import * as Anyone from "@anyone-protocol/anyone-client";
 const HOST = process.env.MGR_HOST || "127.0.0.1";
 const PORT = Number(process.env.MGR_PORT || 8787);
 
-const COOKIE_PATH = process.env.MGR_COOKIE_PATH || "/var/lib/anon/control_auth_cookie";
+const COOKIE_PATH = process.env.MGR_COOKIE_PATH || "/run/anon/control.authcookie";
 const CONTROL_HOST = process.env.MGR_CONTROL_HOST || "127.0.0.1";
 const CONTROL_PORT = Number(process.env.MGR_CONTROL_PORT || 9051);
 
@@ -32,7 +35,7 @@ function _getPersistentCtrl() {
   const PCtrl = {
     _host: process.env.MGR_CONTROL_HOST || "127.0.0.1",
     _port: Number(process.env.MGR_CONTROL_PORT || 9051),
-    _cookiePath: process.env.MGR_COOKIE_PATH || "/var/lib/anon/control_auth_cookie",
+    _cookiePath: process.env.MGR_COOKIE_PATH || "/run/anon/control.authcookie",
     _sock: null, _authenticated: false, _queue: [], _buf: "", _connecting: false,
     async ensureConnected() {
       if (this._sock && !this._sock.destroyed && this._authenticated) return;
@@ -209,55 +212,6 @@ async function _cpGetInfo(cmdLine, timeoutMs=1500){
 }
 
 
-// --- Raw SETCONF helper (eigener Socket, unabhaengig von SDK-Queue) ---
-async function _rawSetconf(kvPairs, timeoutMs) {
-  timeoutMs = timeoutMs || 8000;
-  const cookie = fs.readFileSync(COOKIE_PATH);
-  const hex = cookie.toString("hex");
-  const cmd =
-    "AUTHENTICATE " + hex + "\r\n" +
-    "SETCONF " + kvPairs.join(" ") + "\r\n" +
-    "QUIT\r\n";
-
-  return await new Promise((resolve, reject) => {
-    const sock = net.connect({ host: CONTROL_HOST, port: CONTROL_PORT });
-    let buf = "";
-    let done = false;
-
-    const timer = setTimeout(() => {
-      if (done) return;
-      done = true;
-      try { sock.destroy(); } catch {}
-      reject(new Error("_rawSetconf timeout after " + timeoutMs + "ms"));
-    }, timeoutMs);
-
-    sock.on("connect", () => {
-      try { sock.write(cmd); } catch (e) {
-        if (done) return; done = true; clearTimeout(timer);
-        try { sock.destroy(); } catch {}
-        reject(e);
-      }
-    });
-    sock.on("data", (chunk) => {
-      buf += chunk.toString("utf-8");
-      if (/^250 OK/m.test(buf) || /^[45]\d\d /m.test(buf)) {
-        if (done) return; done = true; clearTimeout(timer);
-        try { sock.end(); } catch {}
-        if (/^250 OK/m.test(buf)) resolve(true);
-        else reject(new Error("_rawSetconf error: " + buf.trim()));
-      }
-    });
-    sock.on("error", (e) => {
-      if (done) return; done = true; clearTimeout(timer); reject(e);
-    });
-    sock.on("close", () => {
-      if (done) return; done = true; clearTimeout(timer);
-      if (/^250 OK/m.test(buf)) resolve(true);
-      else reject(new Error("_rawSetconf closed without 250 OK: " + buf.trim()));
-    });
-  });
-}
-// --- /Raw SETCONF helper ---
 // --- Raw SIGNAL NEWNYM helper (eigener Socket, unabhaengig von SDK-Queue) ---
 async function _rawSignalNewnym(timeoutMs) {
   timeoutMs = timeoutMs || 8000;
@@ -843,7 +797,7 @@ function _parseCircuitStatusLines(lines){
     out.push({
       id,
       status,
-      purpose: purpose || "GENERAL",
+      purpose,
       relays
     });
   }
@@ -1007,9 +961,14 @@ function _refreshRelayIndex() {
   }
 }
 
-function _isBuiltLikeStatus(st){
-  const u = String(st || "").toUpperCase();
-  return u.startsWith("BUILT") || u.startsWith("READY");
+export function countReadyCircuits(initialized, circuits, cacheTs, now = Date.now() / 1000) {
+  const ageSeconds = now - cacheTs;
+  if (!initialized || !(ageSeconds >= 0 && ageSeconds <= 45)) return 0;
+  return circuits.filter(c => c.status.toUpperCase() === "BUILT" && c.purpose === "GENERAL" && c.hops.length > 0).length;
+}
+
+function readyCircuitCount() {
+  return countReadyCircuits(READY && !_bootstrapping && !_rebuilding, _cacheCircuits, _cacheTs);
 }
 
 function hopRole(i, n){
@@ -1041,8 +1000,7 @@ function circuitsToApi(circuits){
 
   for (const c of (circuits || [])) {
     const purpose = String(getPurpose(c) || "").toUpperCase();
-    // keep old behavior: include empty/unknown purpose, but filter non-GENERAL if explicitly present
-    if (purpose && purpose !== "GENERAL") continue;
+    if (purpose !== "GENERAL") continue;
 
     const st = String(getState(c) || "");
     const idv = getId(c);
@@ -1073,7 +1031,7 @@ function circuitsToApi(circuits){
     out.push({
       id: idStr,
       status: st,
-      purpose: purpose || "GENERAL",
+      purpose,
       first_seen_ts: tc,
       age_seconds: Math.max(0, now - tc),
       hops: (relays || []).map((r, idx, arr) => ({
@@ -1104,7 +1062,8 @@ async function DEBUG_CIRCUIT_STATUS(){
 
 async function _refreshCircuitCache(){
   console.error("[cache] refresh begin");
-  if (_cacheRefreshing) return;
+  const manager = vpnManager;
+  if (_cacheRefreshing || !manager?.isReady()) return;
   _cacheRefreshing = true;
 
   try{
@@ -1156,6 +1115,8 @@ async function _refreshCircuitCache(){
       console.error("[cache] control.circuitStatus failed:", e?.message || e);
     }
 
+    // Capture when the status was read; country enrichment may take time.
+    const observedAt = Date.now() / 1000;
     // Ensure array
     if (!Array.isArray(circs)) circs = [];
 
@@ -1168,19 +1129,7 @@ async function _refreshCircuitCache(){
       out = [];
     }
 
-    // 3) Accept READY / OPEN / ESTABLISH as "built-like" too.
-    // vpn-state-manager and fallback parsers do not always normalize to plain BUILT.
-    out = out.filter(c => {
-      const u = String(c?.status || "").toUpperCase();
-      return (
-        u === "BUILT" ||
-        u.startsWith("BUILT") ||
-        u === "READY" ||
-        u.startsWith("READY") ||
-        u === "OPEN" ||
-        u.startsWith("ESTABLISH")
-      );
-    });
+    out = out.filter(c => c.status.toUpperCase() === "BUILT" && c.hops.length > 0);
 
     out.sort((a,b) => (a.first_seen_ts||0) - (b.first_seen_ts||0));
 
@@ -1206,8 +1155,9 @@ async function _refreshCircuitCache(){
       }
     }
 
+    if (manager !== vpnManager) return;
     _cacheCircuits = out;
-    _cacheTs = Date.now()/1000;
+    _cacheTs = observedAt;
     console.error("[cache] refresh done; cached=" + (_cacheCircuits?.length||0));
   } catch (e){
     // IMPORTANT: log, don't swallow silently
@@ -1294,7 +1244,7 @@ async function _fastBackgroundResolve() {
     console.error(`[fast-bg] Done! Resolved ${resolved}/${needed.length} IPs in ${((Date.now() - now) / 1000).toFixed(1)}s`);
     // Persist resolved IP→Country mappings to disk (SDK-compatible format)
     try {
-      const CACHE_FILE = "/root/.anon-cache/ip-country-cache.json";
+      const CACHE_FILE = join(homedir(), ".anon-cache", "ip-country-cache.json");
 
       // Start from existing file (best-effort), then merge in-memory map.
       let existing = {};
@@ -1392,20 +1342,6 @@ async function manualCircuitStatus() {
 }
 // === END PATCH ===
 
-async function _closeGeneralCircuits() {
-  if (!control) return;
-  try {
-    const status = await controlCircuitStatusSafe();
-    const ids = (status || [])
-      .filter((c) => (c.purpose || "").toUpperCase() === "GENERAL")
-      .map((c) => c.circuitId)
-      .filter((n) => Number.isFinite(n));
-    for (const id of ids) {
-      try { await control.closeCircuit(id); } catch {}
-    }
-  } catch {}
-}
-
 function _ensureRotationTimer() {
   if (!rotation.enabled) return;
   _stopRotationTimer();
@@ -1419,9 +1355,10 @@ function _ensureRotationTimer() {
     const nextMs = Math.max(30000, Math.round(baseMs + (Math.random() * 2 - 1) * jitter));
     _rotationNextTs = Math.floor(Date.now() / 1000) + Math.round(nextMs / 1000);
     _rotationTimer = setTimeout(async () => {
+      _rotationTimer = null;
       _rotationLastTs = Math.floor(Date.now() / 1000);
       try { await _withRetry("rotation", 3, 2000); } catch {}
-      scheduleOnce();
+      if (!_rotationTimer) scheduleOnce();
     }, nextMs);
   };
 
@@ -1436,178 +1373,94 @@ function _stopRotationTimer() {
   _rotationNextTs = 0;
 }
 
+// The SDK cannot cancel an in-flight initialize/shutdown. A timeout ends this
+// process so systemd starts a fresh owner of the control connection.
+export async function sdkOperation(label, timeoutMs, operation) {
+  const timer = setTimeout(() => {
+    console.error(label + " timed out; restarting circuit manager");
+    process.exit(1);
+  }, timeoutMs);
+  try {
+    return await operation();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function startVPNManager() {
+  const manager = new Anyone.VPNManager(stateManager, {
+    targets: buildTargets(effectiveHopCount()),
+    healthMonitorInterval: 15000,
+    disablePredictedCircuits: true,
+    disableConflux: true,
+  });
+  // The pinned SDK shares one control reply queue with country resolution.
+  stateManager.pauseBackgroundResolution();
+  try {
+    vpnManager = manager;
+    await sdkOperation("VPN manager initialization", 120000, () => manager.initialize());
+    await _refreshCircuitCache();
+  } finally {
+    stateManager.resumeBackgroundResolution();
+  }
+}
+
+async function stopVPNManager() {
+  const manager = vpnManager;
+  vpnManager = null;
+  if (!manager) return;
+  try {
+    await sdkOperation("VPN manager shutdown", 30000, () => manager.shutdown());
+  } catch (error) {
+    // Cleanup failed; another manager must not inherit these event handlers.
+    console.error("VPN manager shutdown failed:", error);
+    process.exit(1);
+  }
+}
+
 async function rebuildVPNManager(reason = "manual") {
-  console.error("[rebuildVPNManager] ENTER reason=" + reason + " _rebuilding=" + _rebuilding + " READY=" + READY);
   if (_rebuilding) {
-    // PATCH: multi-queue — collect all pending reasons, last-in-wins per semantic group
-    if (!Array.isArray(_pendingRebuild)) _pendingRebuild = [];
-    _pendingRebuild.push(reason);
-    console.error("[rebuildVPNManager] QUEUED reason=" + reason + " queue=" + JSON.stringify(_pendingRebuild));
+    _pendingRebuild = [reason];
     return { ok: true, queued: true, reason };
   }
-  if (!READY || !control || !stateManager) {
-    console.error("[rebuildVPNManager] BLOCKED: not ready (READY=" + READY + " control=" + !!control + " stateManager=" + !!stateManager + ")");
+  if (_bootstrapping || !stateManager?.isReady() || !control) {
     return { ok: false, error: "not_ready" };
   }
 
   _rebuilding = true;
-  // PATCH: Immediately clear stale cache so /status.observed reflects rebuild
+  READY = false;
   _cacheCircuits = [];
   _cacheTs = 0;
+  _stopRotationTimer();
   try {
-    _stopRotationTimer();
-
-    // --- MAKE-BEFORE-BREAK: Build new BEFORE destroying old ---
-    const oldVpnManager = vpnManager;
-
-    // Refresh relay data for new circuit building
-    try {
-      if (typeof stateManager.refreshRelays === "function") {
-        await stateManager.refreshRelays();
-      }
-    } catch {}
-
-    // Build new targets with current settings
-    const newTargets = buildTargets(effectiveHopCount());
-    console.error("[rebuildVPNManager] CURRENT_EXIT_COUNTRIES =", JSON.stringify(CURRENT_EXIT_COUNTRIES));
-    console.error("[rebuildVPNManager] targets[0].exitCountries =", JSON.stringify(newTargets[0]?.exitCountries));
-
-    // Create and initialize new VPNManager (old one still serves traffic!)
-    const newVpnManager = new Anyone.VPNManager(stateManager, {
-      targets: newTargets,
-      healthMonitorInterval: 15000,
-      // disablePredictedCircuits + disableConflux handled via _rawSetconf above
-      // to avoid SDK-internal SETCONF timeout on congested ControlPort queue
-    });
-
-    let initOk = false;
-    try {
-      // Pre-set SETCONF via raw socket BEFORE initialize()
-      try {
-        await _rawSetconf(['__LeaveStreamsUnattached="1"', 'DisablePredictedCircuits=1'], 8000);
-        console.error("[rebuildVPNManager] _rawSetconf OK");
-      } catch (setconfErr) {
-        console.error("[rebuildVPNManager] _rawSetconf failed (non-fatal):", setconfErr?.message || setconfErr);
-      }
-      await Promise.race([
-        newVpnManager.initialize(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error("init timeout 60s")), 60000))
-      ]);
-      initOk = true;
-    } catch (initErr) {
-      console.error("[rebuildVPNManager] New VPNManager init failed:", initErr?.message || initErr);
-    }
-
-    if (initOk) {
-      // === BREAK: Now that new circuits are ready, tear down old ===
-      vpnManager = newVpnManager;
-      console.error("[rebuildVPNManager] Switched to new VPNManager (make-before-break)");
-
-      // Shut down old manager (closes old circuits gracefully)
-      try {
-        if (oldVpnManager && typeof oldVpnManager.shutdown === "function") {
-          await oldVpnManager.shutdown();
-        }
-      } catch {}
-
-      // Clean up leftover GENERAL circuits from old manager
-      // PATCH: Cache sofort refreshen nach Switch, stale circuits erst nach 8s
-      _refreshCircuitCache().catch(() => {});
-      setTimeout(async () => {
-        try { await _closeStaleCircuits(); } catch {}
-      }, 8000);
-
-    } else {
-      // Init failed — fall back to hard rebuild (old behavior)
-      console.error("[rebuildVPNManager] Falling back to hard rebuild...");
-      try {
-        if (newVpnManager && typeof newVpnManager.shutdown === "function") {
-          await newVpnManager.shutdown();
-        }
-      } catch {}
-
-      try {
-        if (oldVpnManager && typeof oldVpnManager.shutdown === "function") {
-          await oldVpnManager.shutdown();
-        }
-      } catch {}
-      vpnManager = null;
-
-      // [OPT1a] NEWNYM removed from hop-switch (caused 10-15s blackout)
-      // try { await _ctrlCmd("SIGNAL NEWNYM", 30000); } catch {}
-      await _closeGeneralCircuits();
-
-      vpnManager = new Anyone.VPNManager(stateManager, {
-        targets: newTargets,
-        healthMonitorInterval: 15000,
-        // disablePredictedCircuits + disableConflux handled via _rawSetconf
-      });
-      // Pre-set SETCONF via raw socket BEFORE initialize()
-      try {
-        await _rawSetconf(['__LeaveStreamsUnattached="1"', 'DisablePredictedCircuits=1'], 8000);
-        console.error("[rebuildVPNManager] _rawSetconf OK");
-      } catch (setconfErr) {
-        console.error("[rebuildVPNManager] _rawSetconf failed (non-fatal):", setconfErr?.message || setconfErr);
-      }
-      await Promise.race([
-        vpnManager.initialize(),
-        new Promise(resolve => setTimeout(() => {
-          console.error("[vpnManager.initialize] fallback timed out after 90s - continuing anyway");
-          resolve();
-        }, 45000))
-      ]);
-    }
-
-    _refreshRelayIndex();
-    await _refreshCircuitCache();
-
+    // Both managers would own stream attachment and mutate the same daemon.
+    await stopVPNManager();
+    await startVPNManager();
+    READY = true;
     INIT_ERROR = "";
     _ensureRotationTimer();
+    setTimeout(() => _closeStaleCircuits().catch(console.error), 8000);
     return { ok: true, reason };
-  } catch (e) {
-    INIT_ERROR = String(e && (e.stack || e.message) ? (e.stack || e.message) : e);
+  } catch (error) {
+    INIT_ERROR = String(error);
+    await stopVPNManager();
     return { ok: false, error: INIT_ERROR };
   } finally {
     _rebuilding = false;
-    console.error("[rebuildVPNManager] EXIT reason=" + reason);
-    if (Array.isArray(_pendingRebuild) && _pendingRebuild.length) {
-      // PATCH: drain queue — use last reason (most recent wins)
-      const nextReason = _pendingRebuild[_pendingRebuild.length - 1];
-      _pendingRebuild = [];
-      console.error("[rebuildVPNManager] Running queued rebuild reason=" + nextReason);
-      setTimeout(() => rebuildVPNManager(nextReason).catch(e =>
-        console.error("[rebuildVPNManager] queued rebuild failed:", e?.message || e)
-      ), 100);
-    } else {
-      _pendingRebuild = [];
-    }
+    const pending = _pendingRebuild.pop();
+    if (pending) setImmediate(() => _withRetry(pending).catch(console.error));
   }
 }
 
-// Helper: close old GENERAL circuits that don't belong to current VPNManager
-
-// -----------------------------------------------------------------------------
-// _withRetry: Fuehrt rebuildVPNManager bis zu maxAttempts mal aus.
-// -----------------------------------------------------------------------------
 async function _withRetry(reason = "manual", maxAttempts = 3, delayMs = 2000) {
+  let result;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      console.log(`[_withRetry] Attempt ${attempt}/${maxAttempts} reason=${reason}...`);
-      await rebuildVPNManager(reason);
-      console.log(`[_withRetry] Success on attempt ${attempt}`);
-      return { ok: true };
-    } catch (err) {
-      console.error(`[_withRetry] Attempt ${attempt} failed:`, err.message);
-      if (attempt < maxAttempts) {
-        console.log(`[_withRetry] Waiting ${delayMs}ms before retry (no NEWNYM)...`);
-        await new Promise(r => setTimeout(r, delayMs));
-      }
-    }
+    result = await rebuildVPNManager(reason);
+    if (result.ok) return result;
+    if (attempt < maxAttempts) await sleep(delayMs);
   }
-  console.error(`[_withRetry] All ${maxAttempts} attempts failed`);
-  return { ok: false, error: "All attempts failed" };
+  return result;
 }
-
 
 // -----------------------------------------------------------------------------
 // Step 4: Explicit Circuit Building mit EXTENDCIRCUIT
@@ -1616,9 +1469,9 @@ async function _withRetry(reason = "manual", maxAttempts = 3, delayMs = 2000) {
 function _getGuards() {
   if (!stateManager || typeof stateManager.getRelays !== "function") return [];
   const relays = stateManager.getRelays() || [];
-  return relays.filter(r => 
-    r.flags && r.flags.includes("Guard") && 
-    r.flags.includes("Running") && 
+  return relays.filter(r =>
+    r.flags && r.flags.includes("Guard") &&
+    r.flags.includes("Running") &&
     r.flags.includes("Stable")
   );
 }
@@ -1626,9 +1479,9 @@ function _getGuards() {
 function _getMiddles() {
   if (!stateManager || typeof stateManager.getRelays !== "function") return [];
   const relays = stateManager.getRelays() || [];
-  return relays.filter(r => 
-    r.flags && 
-    r.flags.includes("Running") && 
+  return relays.filter(r =>
+    r.flags &&
+    r.flags.includes("Running") &&
     r.flags.includes("Stable") &&
     !r.flags.includes("BadExit")
   );
@@ -1645,8 +1498,8 @@ function _getExitsForCountry(countryCode) {
   // Fallback: filter from all relays
   if (stateManager && typeof stateManager.getRelays === "function") {
     const relays = stateManager.getRelays() || [];
-    return relays.filter(r => 
-      r.flags && r.flags.includes("Exit") && 
+    return relays.filter(r =>
+      r.flags && r.flags.includes("Exit") &&
       r.flags.includes("Running") &&
       !r.flags.includes("BadExit") &&
       String(r.country || "").toLowerCase() === cc
@@ -1667,7 +1520,7 @@ function _shuffleArray(arr) {
 function _selectPath(hopCount, exitCountry) {
   const guards = _shuffleArray(_getGuards());
   const exits = _shuffleArray(_getExitsForCountry(exitCountry));
-  
+
   if (guards.length === 0) {
     console.error("[_selectPath] No guards available");
     return null;
@@ -1809,38 +1662,10 @@ async function initManagersOnce() {
   await authenticateWithCookie(control);
 
   stateManager = new Anyone.StateManager(control);
-  await stateManager.initialize();
-
+  await sdkOperation("State manager initialization", 120000, () => stateManager.initialize());
   _refreshRelayIndex();
-
-  // DEBUG: Log exit countries being used  
-  const _initTargets = buildTargets(effectiveHopCount());
-  console.error("[initManagersOnce] CURRENT_EXIT_COUNTRIES =", JSON.stringify(CURRENT_EXIT_COUNTRIES));
-  console.error("[initManagersOnce] targets[0].exitCountries =", JSON.stringify(_initTargets[0]?.exitCountries));
-
-  vpnManager = new Anyone.VPNManager(stateManager, {
-    targets: _initTargets,
-    healthMonitorInterval: 15000,
-    disablePredictedCircuits: true,
-    disableConflux: true,
-  });
-  // Pre-set SETCONF via raw socket before first initialize()
-  try {
-    await _rawSetconf(['__LeaveStreamsUnattached="1"', 'DisablePredictedCircuits=1'], 8000);
-    console.error("[initManagersOnce] _rawSetconf OK");
-  } catch (setconfErr) {
-    console.error("[initManagersOnce] _rawSetconf failed (non-fatal):", setconfErr?.message || setconfErr);
-  }
-  await Promise.race([
-    vpnManager.initialize(),
-    new Promise(resolve => setTimeout(() => {
-      console.error("[vpnManager.initialize] timed out after 45s - continuing anyway");
-      resolve();
-    }, 45000))
-  ]);
-
+  await startVPNManager();
   _startCircuitCache();
-  await _refreshCircuitCache();
 
   INIT_ERROR = "";
   READY = true;
@@ -1849,19 +1674,19 @@ async function initManagersOnce() {
 }
 
 async function bootstrapLoop() {
-  _bootstrapStartedAt = Date.now();
   for (;;) {
     try {
       await initManagersOnce();
       return;
-    } catch (e) {
+    } catch (error) {
       READY = false;
       _bootstrapping = false;
-      INIT_ERROR = String(e && (e.stack || e.message) ? (e.stack || e.message) : e);
-      try { control?.end?.(); } catch {}
-      control = null;
-      stateManager = null;
-      vpnManager = null;
+      INIT_ERROR = String(error);
+      if (control) {
+        // Release the socket, event subscriptions and timers of a partial SDK.
+        console.error("Circuit manager initialization failed:", error);
+        process.exit(1);
+      }
       await sleep(2500);
     }
   }
@@ -1870,8 +1695,6 @@ async function bootstrapLoop() {
 // -----------------------------------------------------------------------------
 // API server
 // -----------------------------------------------------------------------------
-let _bootstrapStartedAt = 0;
-let _lastBootstrapDone = 0;
 const app = express();
 
 function _availableExitCountriesLower(){
@@ -1908,7 +1731,7 @@ app.get("/available-exits", (_req, res) => {
 // --- DEBUG: direct ip->country via ControlPort (GETINFO ip-to-country/<ip>) ---
 app.get("/debug/ip2cc", async (req, res) => {
   const ip = String(req.query.ip || "").trim();
-  if (!ip) return res.status(400).json({ ok:false, error:"missing ip" });
+  if (!net.isIP(ip)) return res.status(400).json({ ok: false, error: "Expected an IPv4 or IPv6 address" });
   try{
     const raw = await _cpGetInfo(`GETINFO ip-to-country/${ip}`);
     const parsed = _parseIpToCountry(raw);
@@ -2023,7 +1846,7 @@ app.get("/debug/circuits", (req, res) => {
 app.use(express.json());
 
 app.get("/health", (_req, res) => {
-  res.json({ ok: true, ready: READY, bootstrapping: _bootstrapping, error: INIT_ERROR || null });
+  res.json({ ok: true, ready: readyCircuitCount() > 0, bootstrapping: _bootstrapping, error: INIT_ERROR || null });
 });
 
 
@@ -2044,7 +1867,7 @@ app.get("/circuit", (_req, res) => {
 app.get("/status", (_req, res) => {
   res.json({
     ok: true,
-    ready: READY,
+    ready: readyCircuitCount() > 0,
     bootstrapping: _bootstrapping,
     lastInitTs: INIT_LAST_TS,
     error: INIT_ERROR || null,
@@ -2248,11 +2071,11 @@ app.get("/debug/relay-sample", async (req, res) => {
 app.get("/debug/explicit-circuit", async (req, res) => {
   const hops = parseInt(req.query.hops || "3", 10);
   const country = String(req.query.country || "de").toLowerCase();
-  
+
   const guards = _getGuards().length;
   const exits = _getExitsForCountry(country).length;
   const path = _selectPath(hops, country);
-  
+
   res.json({
     hops,
     country,
@@ -2269,7 +2092,7 @@ app.get("/debug/explicit-circuit", async (req, res) => {
 app.post("/debug/build-circuit", async (req, res) => {
   const hops = parseInt(req.body?.hops || "3", 10);
   const country = String(req.body?.country || "de").toLowerCase();
-  
+
   try {
     const result = await buildExplicitCircuit(hops, country, 3);
     if (result) {
@@ -2286,44 +2109,37 @@ app.post("/debug/build-circuit", async (req, res) => {
 
 // ── Wait-ready: blocks until at least 1 circuit is BUILT or timeout ──
 app.get("/wait-ready", async (req, res) => {
-  const timeoutMs = Math.min(parseInt(req.query.timeout || "30000", 10), 60000);
+  const requested = Number(req.query.timeout ?? 30000);
+  if (!Number.isFinite(requested) || requested < 0) {
+    return res.status(400).json({ ready: false, error: "Invalid timeout" });
+  }
   const start = Date.now();
-  const poll = async () => {
-    while (Date.now() - start < timeoutMs) {
-      try {
-        const circs = _cacheCircuits || [];
-        const built = circs.filter(c => {
-          const s = String(c?.status || "").toUpperCase();
-          return s.startsWith("BUILT") || s.startsWith("READY") || s === "OPEN" || s.startsWith("ESTABLISH");
-        });
-        if (built.length > 0) {
-          return res.json({ ready: true, circuits: built.length, elapsed: Date.now() - start });
-        }
-      } catch {}
-      await new Promise(r => setTimeout(r, 500));
-    }
-    res.json({ ready: false, circuits: 0, elapsed: Date.now() - start, timeout: true });
-  };
-  poll().catch(e => res.status(500).json({ error: e.message }));
+  const deadline = start + Math.min(requested, 60000);
+  while (true) {
+    const circuits = readyCircuitCount();
+    if (circuits) return res.json({ ready: true, circuits, elapsed: Date.now() - start });
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return res.json({ ready: false, circuits: 0, elapsed: Date.now() - start, timeout: true });
+    await sleep(Math.min(500, remaining));
+  }
 });
 
-app.listen(PORT, HOST, () => {
-  console.log(`Circuit manager API on http://${HOST}:${PORT}`);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const apiServer = app.listen(PORT, HOST, () => {
+    console.log(`Circuit manager API on http://${HOST}:${apiServer.address().port}`);
+  });
+  bootstrapLoop().catch(error => {
+    console.error("Circuit manager startup failed:", error);
+    process.exit(1);
+  });
+  setTimeout(() => _fastBackgroundResolve(), 10000);
 
-// Start bootstrapping asynchronously (keep API available)
-bootstrapLoop().catch((e) => {
-  INIT_ERROR = String(e);
-});
-
-// Trigger fast background IP→Country resolution 10s after startup
-setTimeout(() => _fastBackgroundResolve(), 10000);
-
-// Graceful shutdown
-process.on("SIGTERM", async () => {
-  try { _stopRotationTimer(); } catch {}
-  try { if (_cacheTimer) clearInterval(_cacheTimer); } catch {}
-  try { if (vpnManager?.shutdown) await vpnManager.shutdown(); } catch {}
-  try { control?.end?.(); } catch {}
-  process.exit(0);
-});
+  process.on("SIGTERM", async () => {
+    READY = false;
+    _stopRotationTimer();
+    clearInterval(_cacheTimer);
+    await stopVPNManager();
+    control?.end();
+    process.exit(0);
+  });
+}

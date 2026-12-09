@@ -10,11 +10,15 @@ modprobe dwc2 2>/dev/null || true
 GADGET_DIR="/sys/kernel/config/usb_gadget/g1"
 UDC_NAME=""
 
-if [[ -d "$GADGET_DIR" ]]; then
-  if [[ -w "$GADGET_DIR/UDC" ]]; then
-    echo "" > "$GADGET_DIR/UDC" 2>/dev/null || true
+# configfs attributes cannot be removed recursively. Reuse an existing NCM
+# gadget when systemd restarts, including one created by an earlier release.
+if [[ -s "$GADGET_DIR/UDC" && -n "$(cat "$GADGET_DIR/UDC")" ]]; then
+  if [[ -L "$GADGET_DIR/configs/c.1/ncm.usb0" ]] && ip link show usb0 >/dev/null 2>&1; then
+    log "Existing USB network gadget is ready"
+    exit 0
   fi
-  rm -rf "$GADGET_DIR"
+  log "USB controller already bound to another configuration at $GADGET_DIR"
+  exit 1
 fi
 
 mkdir -p "$GADGET_DIR"
@@ -43,7 +47,9 @@ echo 250 > configs/c.1/MaxPower
 mkdir -p functions/ncm.usb0
 echo "02:11:22:33:44:55" > functions/ncm.usb0/dev_addr
 echo "02:11:22:33:44:56" > functions/ncm.usb0/host_addr
-ln -sfn functions/ncm.usb0 configs/c.1/ncm.usb0
+if [[ ! -L configs/c.1/ncm.usb0 ]]; then
+  ln -s "$GADGET_DIR/functions/ncm.usb0" configs/c.1/ncm.usb0
+fi
 
 for i in $(seq 1 30); do
   UDC_NAME="$(ls /sys/class/udc 2>/dev/null | head -n 1 || true)"
@@ -62,8 +68,9 @@ for i in $(seq 1 20); do
 done
 
 if ip link show usb0 >/dev/null 2>&1; then
-  ip link set usb0 up || true
+  # The routing service raises usb0 after installing its firewall.
   log "Gadget bound to UDC $UDC_NAME; usb0 present"
 else
-  log "Gadget bound to UDC $UDC_NAME; usb0 not visible yet"
+  log "Gadget bound to UDC $UDC_NAME but usb0 did not appear"
+  exit 1
 fi

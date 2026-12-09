@@ -1,17 +1,25 @@
 [Unit]
-Description=Anyone Stick Circuit Manager (ControlPort owner)
-After=network.target anon.service
-Wants=network.target anon.service
-
-StartLimitIntervalSec=60
-StartLimitBurst=10
+Description=Anyone Stick circuit manager
+Wants=anon@default.service
+After=anon@default.service
 
 [Service]
-ExecStartPre=/usr/bin/mkdir -p /root/.anon-cache
-ExecStartPre=/usr/bin/chown -R root:root /root/.anon-cache
-ExecStart=/usr/bin/node /opt/anyone-stick/circuit-manager/server.mjs
+User=anyone-circuit
+Group=anyone-circuit
+SupplementaryGroups=debian-anon
+StateDirectory=anyone-circuit
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/anyone-circuit
+Environment=MGR_COOKIE_PATH=/run/anon/control.authcookie
+Environment=MGR_HOST=127.0.0.1
+WorkingDirectory=/opt/anyone-stick/current/circuit-manager
+ExecStart=/usr/bin/node server.mjs
 Restart=on-failure
 RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
 
 [Install]
 WantedBy=multi-user.target

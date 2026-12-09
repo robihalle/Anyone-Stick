@@ -3,7 +3,7 @@
 # Control / auth
 ControlPort 9051
 CookieAuthentication 1
-CookieAuthFile /var/lib/anon/control_auth_cookie
+CookieAuthFile /run/anon/control.authcookie
 CookieAuthFileGroupReadable 1
 
 # Client ports (localhost only)

@@ -1,0 +1,153 @@
+#!/usr/bin/python3 -I
+"""Fixed privileged operations used by the unprivileged portal."""
+import json
+import os
+import re
+import subprocess
+import sys
+
+NMCLI = "/usr/bin/nmcli"
+SCRIPTS = {
+    "mode-normal": ["/usr/local/bin/mode_normal.sh"],
+    "mode-privacy": ["/usr/local/bin/mode_privacy.sh"],
+    "killswitch-on": ["/usr/local/bin/anyone_killswitch.sh", "on"],
+    "killswitch-off": ["/usr/local/bin/anyone_killswitch.sh", "off"],
+}
+
+
+def networks(output):
+    found = {}
+    for line in output.splitlines():
+        active, separator, escaped = line.partition(":")
+        if separator and escaped:
+            ssid = re.sub(r"\\([:\\])", r"\1", escaped)
+            found[ssid] = found.get(ssid, False) or active == "yes"
+    return [{"ssid": ssid, "connected": active} for ssid, active in found.items()]
+
+
+
+NM = "org.freedesktop.NetworkManager"
+MANAGER_PATH = "/org/freedesktop/NetworkManager"
+PROPERTIES = "org.freedesktop.DBus.Properties"
+PROFILE = NM + ".Settings.Connection"
+WIRELESS = "802-11-wireless"
+SECURITY = "802-11-wireless-security"
+
+
+def saved_profile(bus, dbus, device, ssid):
+    props = dbus.Interface(bus.get_object(NM, device), PROPERTIES)
+    active = props.Get(NM + ".Device", "ActiveConnection")
+    active_uuid = ""
+    if active != "/":
+        active_props = dbus.Interface(bus.get_object(NM, active), PROPERTIES)
+        active_uuid = active_props.Get(NM + ".Connection.Active", "Uuid")
+    matches = []
+    for path in props.Get(NM + ".Device", "AvailableConnections"):
+        profile = dbus.Interface(bus.get_object(NM, path), PROFILE)
+        settings = profile.GetSettings()
+        connection = settings["connection"]
+        if (connection["type"] == WIRELESS and
+                bytes(settings[WIRELESS]["ssid"]) == ssid.encode("utf-8") and
+                settings.get(SECURITY, {}).get("key-mgmt") in ("wpa-psk", "sae")):
+            matches.append(((connection["uuid"] == active_uuid, connection.get("timestamp", 0)),
+                            profile, settings))
+    if matches:
+        _, profile, settings = max(matches, key=lambda match: match[0])
+        return profile, settings
+    return None
+
+
+def try_saved_password(manager, device, profile, settings, password):
+    import dbus
+
+    # GetSettings omits secrets. Bookworm's GetSecrets merges the requested
+    # setting's agent secrets and the stored secrets of the connection.
+    original = {key: dict(values) for key, values in settings.items()}
+    for key, values in profile.GetSecrets(SECURITY).items():
+        original[key].update(values)
+    trial = dict(original)
+    trial[SECURITY] = dict(original[SECURITY], psk=password)
+    trial[SECURITY]["psk-flags"] = dbus.UInt32(0)
+    checkpoint = manager.CheckpointCreate([device], 35, 0)
+    try:
+        # Keep the existing UUID and settings on disk until association succeeds.
+        profile.UpdateUnsaved(trial)
+        subprocess.run([NMCLI, "--wait", "25", "connection", "up", "uuid",
+                        settings["connection"]["uuid"], "ifname", "wlan0"],
+                       check=True, timeout=28, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        profile.Save()
+    except Exception:
+        try:
+            profile.UpdateUnsaved(original)
+        finally:
+            manager.CheckpointRollback(checkpoint)
+        raise
+    manager.CheckpointDestroy(checkpoint)
+
+
+def connect_saved_wifi(ssid, password):
+    import dbus
+
+    try:
+        bus = dbus.SystemBus()
+        manager = dbus.Interface(bus.get_object(NM, MANAGER_PATH), NM)
+        device = manager.GetDeviceByIpIface("wlan0")
+        selected = saved_profile(bus, dbus, device, ssid)
+        if selected is None:
+            return False
+        profile, settings = selected
+        try_saved_password(manager, device, profile, settings, password)
+        return True
+    except dbus.DBusException:
+        raise OSError("NetworkManager could not update the Wi-Fi connection") from None
+
+
+def wifi_connect(data):
+    if not isinstance(data, dict):
+        raise ValueError("Invalid Wi-Fi credentials")
+    ssid, password = data.get("ssid"), data.get("password", "")
+    if not isinstance(ssid, str) or not 1 <= len(ssid.encode()) <= 32:
+        raise ValueError("Invalid SSID")
+    if not isinstance(password, str) or len(password.encode()) > 256:
+        raise ValueError("Invalid password")
+    if any(c in ssid + password for c in "\r\n\0"):
+        raise ValueError("Invalid Wi-Fi credentials")
+    if password and connect_saved_wifi(ssid, password):
+        return
+    # --ask reads the secret from stdin. Keep it out of process arguments and logs.
+    subprocess.run([NMCLI, "--wait", "30", "--ask", "device", "wifi", "connect",
+                    ssid, "ifname", "wlan0"], input=password + "\n", text=True,
+                   check=True, timeout=35, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def main(argv):
+    if len(argv) != 1:
+        return 2
+    action = argv[0]
+    os.environ.clear()
+    os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL="C.UTF-8")
+    if action in SCRIPTS:
+        os.execv(SCRIPTS[action][0], SCRIPTS[action])
+    if action == "wifi-scan":
+        result = subprocess.run([NMCLI, "--terse", "--escape", "yes", "--fields", "ACTIVE,SSID",
+                                 "device", "wifi", "list", "ifname", "wlan0"],
+                                text=True, capture_output=True, check=True, timeout=15)
+        print(json.dumps({"networks": networks(result.stdout)}))
+    elif action == "wifi-connect":
+        import fcntl
+
+        credentials = json.loads(sys.stdin.buffer.read(8193))
+        # One request owns wlan0 until activation or rollback has finished.
+        with open("/run/anyone-stick/wifi-connect.lock", "a", encoding="ascii") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            wifi_connect(credentials)
+    else:
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (ValueError, OSError, subprocess.SubprocessError):
+        sys.exit(1)

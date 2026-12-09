@@ -1,218 +1,61 @@
-#!/bin/bash
-# Anyone Stick - Privacy Mode (PREWARM -> FAST FLIP, LEAK-FREE)
-# Key: keep client online until we KNOW anon+circuit-manager are ready, then flip iptables instantly.
-
+#!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname -- "$0")/anyone_routing.sh"
 
-IN_IF="usb0"
-OUT_IF="wlan0"
-PI_IP="192.168.7.1"
-
-TRANS_PORT="9040"
-DNS_PORT="9053"
-SOCKS_PORT="9050"
-CTRL_HOST="127.0.0.1"
-CTRL_PORT="9051"
-CTRL_COOKIE="/var/lib/anon/control_auth_cookie"
-
-CM_BASE="${CM_BASE:-http://127.0.0.1:8787}"
-CM_SVC="${CM_SVC:-anyone-stick-circuit-manager.service}"
-
-STATE_DIR="/var/lib/anyone-stick"
-PRIV_OK="${STATE_DIR}/privacy_verified"
-NORM="/usr/local/bin/mode_normal.sh"
-
-log(){ echo "[privacy] $*"; }
-
-mkdir -p "$STATE_DIR" >/dev/null 2>&1 || true
-rm -f "$PRIV_OK" >/dev/null 2>&1 || true
-
-rollback(){
-  log "ERROR -> rollback to NORMAL"
-  rm -f "$PRIV_OK" >/dev/null 2>&1 || true
-  [ -x "$NORM" ] && "$NORM" >/dev/null 2>&1 || true
-}
-trap rollback ERR
-
-is_listening_tcp() {
-  local ip="$1" port="$2"
-  ss -lnt 2>/dev/null | awk -v ip="$ip" -v port="$port" '($4==ip ":" port){f=1} END{exit(f?0:1)}'
-}
-
-is_listening_udp() {
-  local ip="$1" port="$2"
-  ss -lun 2>/dev/null | awk -v ip="$ip" -v port="$port" '($4==ip ":" port){f=1} END{exit(f?0:1)}'
-}
-
-read_cookie_hex() {
-  [ -r "$CTRL_COOKIE" ] || return 1
-  CTRL_COOKIE="$CTRL_COOKIE" python3 - <<'PYC'
-import binascii
-import os
-path = os.environ["CTRL_COOKIE"]
-with open(path, "rb") as f:
-    print(binascii.hexlify(f.read()).decode(), end="")
-PYC
-}
-
-bootstrap_progress() {
-  local hex line prog req
-  hex="$(read_cookie_hex 2>/dev/null || true)"
-  [ -n "$hex" ] || { echo ""; return 0; }
-  req=$'AUTHENTICATE '"$hex"$'\r\nGETINFO status/bootstrap-phase\r\nQUIT\r\n'
-  line="$(printf "%s" "$req" | nc -w 2 "$CTRL_HOST" "$CTRL_PORT" 2>/dev/null | sed -n 's/^250-status\/bootstrap-phase=//p' | tail -n 1 || true)"
-  prog="$(echo "$line" | sed -n 's/.*PROGRESS=\([0-9][0-9]*\).*/\1/p')"
-  echo "${prog:-}"
-}
-
-wait_bootstrap_100() {
-  local max="${1:-120}" t=0
-  while [ "$t" -lt "$max" ]; do
-    if is_listening_tcp 127.0.0.1 "$CTRL_PORT" && [ -r "$CTRL_COOKIE" ]; then
-      local prog
-      prog="$(bootstrap_progress 2>/dev/null || true)"
-      if [ -n "$prog" ]; then
-        log "bootstrap progress=${prog}%"
-        [ "$prog" -ge 100 ] && return 0
-      fi
-    fi
-    sleep 1; t=$((t+1))
-  done
-  return 1
-}
-
-socks_verified() {
-  local url body
-  for url in \
-    "http://ip-api.com/line/?fields=query" \
-    "https://check.en.anyone.tech/" \
-    "http://example.com/"
-  do
-    body="$(curl -sS --max-time 8 --connect-timeout 4 \
-      --socks5-hostname "127.0.0.1:${SOCKS_PORT}" \
-      "$url" 2>/dev/null || true)"
-    if [ -n "$body" ]; then
-      log "socks_verified via $url"
-      return 0
-    fi
-  done
-  return 1
-}
-
-wait_socks_verified() {
-  local max="${1:-40}" t=0
-  while [ "$t" -lt "$max" ]; do
-    socks_verified && return 0
-    sleep 1; t=$((t+1))
-  done
-  return 1
-}
-
-cm_ready() {
-  curl -fsS --max-time 1 "${CM_BASE}/health" 2>/dev/null | grep -q '"ready":true'
-}
-
-cm_hops_len() {
-  python3 -c '
-import json, urllib.request, os
-try:
-    base = os.environ.get("CM_BASE","http://127.0.0.1:8787").rstrip("/")
-    with urllib.request.urlopen(base + "/circuit", timeout=2) as r:
-        d = json.loads(r.read().decode("utf-8","replace"))
-    hops = d.get("hops") or []
-    print(len(hops) if isinstance(hops, list) else 0, end="")
-except Exception:
-    print(0, end="")
-' 2>/dev/null || echo 0
-}
-
-wait_cm_ready_and_circuit() {
-  local max="${1:-25}" t=0
-  while [ "$t" -lt "$max" ]; do
-    if cm_ready; then
-      local n
-      n="$(cm_hops_len || echo 0)"
-      if [ "${n:-0}" -ge 2 ]; then
-        log "circuit-manager ready; hops=${n}"
-        return 0
-      fi
-    fi
-    sleep 1; t=$((t+1))
-  done
-  return 1
-}
-
-apply_leakfree_firewall() {
-  log "Applying leak-free firewall (flip routing now)..."
-
-  pkill -HUP -x anon 2>/dev/null || true
-  sleep 1
-
-  sysctl -w net.ipv4.ip_forward=1 >/dev/null
-  sysctl -w net.ipv4.conf."$IN_IF".route_localnet=1 >/dev/null 2>&1 || true
-  sysctl -w net.ipv4.conf.all.route_localnet=1 >/dev/null 2>&1 || true
-
-  iptables -F
-  iptables -t nat -F
-  iptables -t mangle -F
-
-  sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null 2>&1 || true
-  sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
-  sysctl -w net.ipv6.conf.lo.disable_ipv6=1 >/dev/null 2>&1 || true
-
-  iptables -P INPUT ACCEPT
-  iptables -P OUTPUT ACCEPT
-  iptables -P FORWARD DROP
-
-  iptables -t nat -A PREROUTING -i "$IN_IF" -p udp --dport 53 -j DNAT --to-destination 127.0.0.1:"$DNS_PORT"
-  iptables -t nat -A PREROUTING -i "$IN_IF" -d "$PI_IP" -j RETURN
-  iptables -t nat -A PREROUTING -i "$IN_IF" -p tcp -j DNAT --to-destination 127.0.0.1:"$TRANS_PORT"
-
-  iptables -A INPUT -i "$IN_IF" -p tcp --dport "$TRANS_PORT" -j ACCEPT
-  iptables -A INPUT -i "$IN_IF" -p udp --dport "$DNS_PORT" -j ACCEPT
-  iptables -A INPUT -i "$IN_IF" -p udp -j DROP
-
-  iptables -A OUTPUT -o "$OUT_IF" -j ACCEPT
-  iptables -t nat -A POSTROUTING -o "$OUT_IF" -j MASQUERADE
-
-  iptables -t mangle -A OUTPUT -o "$OUT_IF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu || true
-  iptables -t mangle -A POSTROUTING -o "$OUT_IF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu || true
-
-  ip6tables -P FORWARD DROP >/dev/null 2>&1 || true
-  ip6tables -F >/dev/null 2>&1 || true
-  ip6tables -t nat -F >/dev/null 2>&1 || true
-  ip6tables -A INPUT  -i "$IN_IF" -j DROP >/dev/null 2>&1 || true
-  ip6tables -A FORWARD -i "$IN_IF" -j DROP >/dev/null 2>&1 || true
-  ip6tables -A OUTPUT -o "$IN_IF" -j DROP >/dev/null 2>&1 || true
-
-  log "Leak-free firewall active."
-}
-
-if cm_ready; then
-  n="$(cm_hops_len || echo 0)"
-  if [ "${n:-0}" -ge 2 ] && socks_verified; then
-    log "Fast-path: warm (hops=${n}) + SOCKS ok -> flip"
-    apply_leakfree_firewall
-    date > "$PRIV_OK" 2>/dev/null || true
-    log "OK: Privacy VERIFIED + routing active (fast-path)."
-    trap - ERR
+case "${1:-}" in
+    ""|--restore) ;;
+    *) echo "Usage: mode_privacy.sh [--restore]" >&2; exit 2 ;;
+esac
+lock_routing
+initialize_state
+if [[ "${1:-}" == --restore && "$(desired_mode)" != privacy ]]; then
     exit 0
-  fi
 fi
+apply_routing blocked "$(kill_state)"
+rm -f -- "$VERIFIED"
+write_state "$DESIRED" privacy
+if [[ -e "$KILL" ]]; then
+    rm -f -- "$PENDING"
+    echo "Privacy selected. The manual kill switch is active."
+    exit 0
+fi
+request_id=$(cat /proc/sys/kernel/random/uuid)
+write_state "$PENDING" "$request_id"
+unlock_routing
 
-log "Prewarm: verifying anon + circuit-manager BEFORE flipping..."
-is_listening_tcp 127.0.0.1 "$TRANS_PORT"
-is_listening_tcp 127.0.0.1 "$SOCKS_PORT"
-is_listening_tcp 127.0.0.1 "$CTRL_PORT"
-is_listening_udp 127.0.0.1 "$DNS_PORT"
+still_requested() {
+    [[ -e "$PENDING" ]] && [[ "$(cat -- "$PENDING" 2>/dev/null)" == "$request_id" ]]
+}
 
-wait_bootstrap_100 120
-wait_socks_verified 40
-wait_cm_ready_and_circuit 25
+tunnel_ready() {
+    ss -H -ltn 'sport = :9040' | grep -F '127.0.0.1:9040' >/dev/null &&
+    ss -H -lun 'sport = :9053' | grep -F '127.0.0.1:9053' >/dev/null &&
+    curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:8787/health |
+        jq -e '.ok == true and .ready == true and .bootstrapping != true' >/dev/null &&
+    curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:8787/circuit |
+        jq -e '.ok == true and (.hops | type == "array" and length >= 2)' >/dev/null &&
+    curl --noproxy '' --proxy socks5h://127.0.0.1:9050 -fsS --max-time 8 \
+        https://check.en.anyone.tech/api/ip |
+        jq -e '.IsAnon == true and (.IP | type == "string" and length > 0)' >/dev/null
+}
 
-apply_leakfree_firewall
-date > "$PRIV_OK" 2>/dev/null || true
-log "OK: Privacy VERIFIED + routing active."
+deadline=$((SECONDS + 120))
+while (( SECONDS < deadline )); do
+    still_requested || exit 0
+    [[ ! -e "$KILL" ]] || exit 0
+    if tunnel_ready; then
+        lock_routing
+        if still_requested && [[ "$(desired_mode)" == privacy ]]; then
+            apply_routing privacy "$(kill_state)"
+            write_state "$VERIFIED" "$request_id"
+            rm -f -- "$PENDING"
+            echo "Privacy routing active."
+        fi
+        exit 0
+    fi
+    sleep 2
+done
 
-trap - ERR
-exit 0
+# Keep the USB guard and the persistent privacy request in force on any failure.
+echo "Privacy tunnel unavailable. Direct forwarding remains blocked." >&2
+exit 1

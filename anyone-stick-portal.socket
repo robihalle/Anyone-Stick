@@ -1,0 +1,14 @@
+[Unit]
+Description=Anyone Stick management socket on USB
+DefaultDependencies=no
+Requires=anyone-stick.service
+After=anyone-stick.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Socket]
+ListenStream=192.168.7.1:80
+BindToDevice=usb0
+
+[Install]
+WantedBy=multi-user.target

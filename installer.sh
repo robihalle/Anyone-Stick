@@ -1,487 +1,309 @@
 #!/bin/bash
+# Raspberry Pi OS Lite 64-bit (Bookworm), Pi Zero 2 W.
 set -euo pipefail
+export LC_ALL=C DEBIAN_FRONTEND=noninteractive
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 022
 
-# =============================================================================
-# Anyone Stick -- Installer
-# Target: Raspberry Pi Zero 2W | Raspberry Pi OS Lite 64-bit (Bookworm/Trixie)
-# Usage:  sudo bash install.sh
-# Prereq: Pi is connected to WiFi with internet access
-# =============================================================================
+die() { printf 'Installation failed: %s\n' "$*" >&2; exit 1; }
+[[ $EUID -eq 0 ]] || die 'Run sudo bash installer.sh.'
+source /etc/os-release
+[[ $(dpkg --print-architecture) == arm64 && ${VERSION_CODENAME:-} == bookworm ]] ||
+    die 'This release requires Raspberry Pi OS Lite 64-bit Bookworm (ARM64).'
 
-REPO_RAW="https://raw.githubusercontent.com/robihalle/Anyone-Stick/feature/2-hops"
-
-CM_DIR="/opt/anyone-stick/circuit-manager"
-PRIMARY_USER="${SUDO_USER:-$(awk -F: '$3 == 1000 {print $1; exit}' /etc/passwd 2>/dev/null || true)}"
-PORTAL_DIR="/opt/anyone-stick/portal"
-BIN_DIR="/usr/local/bin"
-SYSTEMD_DIR="/etc/systemd/system"
-STATE_DIR="/var/lib/anyone-stick"
-
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m'
-
-log()     { echo -e "${BLUE}[INFO]${NC}  $*"; }
-ok()      { echo -e "${GREEN}[ OK ]${NC}  $*"; }
-warn()    { echo -e "${YELLOW}[WARN]${NC}  $*"; }
-error()   { echo -e "${RED}[ERR ]${NC}  $*" >&2; exit 1; }
-section() { echo -e "\n${BLUE}======================================${NC}"; \
-            echo -e "${BLUE}  $*${NC}"; \
-            echo -e "${BLUE}======================================${NC}"; }
-
-# =============================================================================
-# 0 -- Preflight
-# =============================================================================
-section "0/9 - Preflight Checks"
-
-[[ $EUID -ne 0 ]] && error "Please run as root: sudo bash install.sh"
-
-ARCH=$(uname -m)
-log "Architecture: $ARCH"
-[[ "$ARCH" != "aarch64" && "$ARCH" != "armv7l" ]] && warn "Unknown architecture -- proceed at your own risk."
-
-ping -c1 -W5 1.1.1.1 &>/dev/null || error "No internet connection. Please configure WiFi first."
-ok "Internet connection confirmed"
-
-# Script lives in repo root -- reference files relative to it
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-log "Installer directory: $SCRIPT_DIR"
-[[ -n "${PRIMARY_USER:-}" ]] && log "Primary user: $PRIMARY_USER" || warn "Could not determine primary user; continuing as root"
-log "Portal directory: $PORTAL_DIR"
-
-# Helper: copy file from local repo OR download from remote
-copy_file() {
-  local src="$1"   # relative path within repo
-  local dst="$2"
-  local mode="${3:-644}"
-
-  mkdir -p "$(dirname "$dst")"
-
-  if [[ -f "$SCRIPT_DIR/$src" ]]; then
-    cp "$SCRIPT_DIR/$src" "$dst"
-  else
-    curl -fsSL "$REPO_RAW/$src" -o "$dst" \
-      || error "Failed to download $src."
-  fi
-
-  chmod "$mode" "$dst"
-  ok "Deployed: $dst"
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+prefix=/opt/anyone-stick
+units=(usb-gadget.service anyone-stick.service anyone-stick-circuit-manager.service
+       anyone-stick-privacy-restore.service anyone-stick-portal.socket anyone-stick-portal.service)
+scripts=(usb_gadget_setup.sh start_anyone_stack.sh mode_normal.sh mode_privacy.sh
+         anyone_routing.sh anyone_killswitch.sh)
+for file in "${units[@]}" "${scripts[@]}" app.py anonrc boot-config.awk logo.png server.mjs package.json package-lock.json \
+        anyone-stick.sudoers anyone-portal-helper anyone-portal-credentials; do
+    [[ -s "$repo/$file" ]] || die "Missing $file. Run the installer from a complete checkout."
+done
+boot=/boot/firmware
+[[ -f $boot/config.txt ]] || boot=/boot
+[[ -f $boot/config.txt && -f $boot/cmdline.txt ]] || die 'Raspberry Pi boot files missing.'
+exec 9>/run/anyone-stick-install.lock
+flock -n 9 || die 'Another installation is running.'
+work=$(mktemp -d)
+release=''
+published=false
+transaction=false
+recovery=''
+cleanup() {
+    local rc=$?
+    trap - EXIT INT TERM
+    if "$transaction"; then
+        printf 'Restoring the previous stick configuration after an interrupted upgrade.\n' >&2
+        rollback || printf 'Some services could not be restored. Recovery files: %s\n' "$recovery" >&2
+    fi
+    rm -rf -- "$work"
+    if [[ -n $release && $published == false ]]; then rm -rf -- "$release"; fi
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+backup=/var/backups/anyone-stick
+install -d -m 0700 "$backup"
+save_original() {
+    local src=$1 saved="$backup/${1#/}"
+    if [[ -e $src || -L $src ]] && [[ ! -e $saved && ! -L $saved ]]; then
+        install -d -m 0700 "$(dirname "$saved")"
+        cp -a -- "$src" "$saved"
+    fi
 }
 
-# =============================================================================
-# 1 -- System Packages
-# =============================================================================
-section "1/9 - System Packages"
+printf 'Installing system dependencies…\n'
+apt-get update
+apt-get install -y --no-install-recommends ca-certificates curl gnupg sudo \
+    python3 python3-dbus python3-flask python3-requests gunicorn network-manager dnsmasq \
+    nftables iptables iproute2 util-linux jq
+visudo -cf "$repo/anyone-stick.sudoers"
 
-apt-get update -qq
-apt-get install -y --no-install-recommends \
-  git curl wget gnupg netcat-openbsd \
-  python3 python3-pip python3-venv \
-  network-manager dnsmasq \
-  iptables iproute2 \
-  jq usbutils dnsutils
-ok "Packages installed"
-
-# systemd-resolved conflicts with dnsmasq on port 53
-if systemctl is-active --quiet systemd-resolved; then
-  systemctl disable --now systemd-resolved
-  rm -f /etc/resolv.conf
-  echo 'nameserver 1.1.1.1' > /etc/resolv.conf
-  ok "systemd-resolved disabled"
-fi
-
-# NetworkManager as default network backend
-systemctl enable --now NetworkManager
-ok "NetworkManager active"
-
-# =============================================================================
-# 2 — USB Gadget (dwc2 + configfs/NCM)
-# =============================================================================
-section "2/9 · USB Gadget"
-
-CONFIG_TXT="/boot/firmware/config.txt"
-[[ ! -f "$CONFIG_TXT" ]] && CONFIG_TXT="/boot/config.txt"  # fallback for older images
-
-# --- config.txt: dtoverlay=dwc2,dr_mode=peripheral ---
-# Do NOT overwrite the whole file — it contains board-specific settings.
-# We need dr_mode=peripheral to force gadget mode (not host mode).
-
-# Remove any bare "dtoverlay=dwc2" (without dr_mode) to avoid conflicts
-sed -i '/^dtoverlay=dwc2$/d' "$CONFIG_TXT"
-
-# Ensure [all] section has the correct overlay
-if ! grep -q 'dtoverlay=dwc2,dr_mode=peripheral' "$CONFIG_TXT"; then
-  if grep -q '^\[all\]' "$CONFIG_TXT"; then
-    sed -i '/^\[all\]/a dtoverlay=dwc2,dr_mode=peripheral' "$CONFIG_TXT"
-  else
-    cat >> "$CONFIG_TXT" << 'DTOVERLAY'
-
-# Anyone Stick — USB Gadget
-[all]
-enable_uart=1
-dtoverlay=dwc2,dr_mode=peripheral
-DTOVERLAY
-  fi
-  ok "dtoverlay=dwc2,dr_mode=peripheral added to [all] in $CONFIG_TXT"
-else
-  ok "dtoverlay=dwc2,dr_mode=peripheral already present"
-fi
-
-# --- cmdline.txt: modules-load=dwc2 ---
-# IMPORTANT: cmdline.txt must remain a single line — never append a newline!
-# Do NOT replace this file: it contains the root PARTUUID which is unique per SD card.
-CMDLINE_TXT="/boot/firmware/cmdline.txt"
-[[ ! -f "$CMDLINE_TXT" ]] && CMDLINE_TXT="/boot/cmdline.txt"
-
-if ! grep -q 'modules-load=dwc2' "$CMDLINE_TXT"; then
-  if grep -q 'rootwait' "$CMDLINE_TXT"; then
-    sed -i 's/rootwait/modules-load=dwc2 rootwait/' "$CMDLINE_TXT"
-  else
-    sed -i 's/$/ modules-load=dwc2/' "$CMDLINE_TXT"
-  fi
-  ok "modules-load=dwc2 injected into $CMDLINE_TXT"
-else
-  ok "modules-load=dwc2 already present"
-fi
-
-# Load libcomposite kernel module at boot (required for configfs USB gadget)
-if ! grep -q 'libcomposite' /etc/modules-load.d/*.conf 2>/dev/null; then
-  echo 'libcomposite' > /etc/modules-load.d/usb-gadget.conf
-  ok "libcomposite added to modules-load"
-fi
-
-copy_file "usb_gadget_setup.sh"  "$BIN_DIR/usb_gadget_setup.sh"  755
-copy_file "usb-gadget.service"   "$SYSTEMD_DIR/usb-gadget.service" 644
-
-# =============================================================================
-# 3 — Anyone Protocol (anon)
-# =============================================================================
-section "3/9 · Anyone Protocol (anon)"
-
-. /etc/os-release
-
-ANYONE_REPO_BASE="https://deb.en.anyone.tech"
-ANYONE_KEYRING="/etc/apt/trusted.gpg.d/anon.asc"
-ANYONE_LIST="/etc/apt/sources.list.d/anon.list"
-ANYONE_SUITE_PRIMARY="anon-live-${VERSION_CODENAME}"
-ANYONE_SUITE_FALLBACK="anon-live-bookworm"
-
-configure_anyone_repo() {
-  local suite="$1"
-
-  echo "deb [signed-by=${ANYONE_KEYRING}] ${ANYONE_REPO_BASE} ${suite} main" \
-    > "$ANYONE_LIST"
-
-  if apt-get update \
-      -o Dir::Etc::sourcelist="$ANYONE_LIST" \
-      -o Dir::Etc::sourceparts="-" \
-      -o APT::Get::List-Cleanup="0" \
-      >/tmp/anyone-stick-apt-check.log 2>&1; then
-    return 0
-  fi
-
-  warn "Anyone repo suite ${suite} could not be used on this image."
-  tail -n 20 /tmp/anyone-stick-apt-check.log || true
-  return 1
+# Reject both an unexpected signing key and any additional primary key.
+install_key() {
+    local url=$1 fingerprint=$2 target=$3 actual
+    curl -fsSL --retry 3 "$url" -o "$work/key"
+    actual=$(gpg --batch --show-keys --with-colons "$work/key" |
+        awk -F: '$1=="pub" {want=1} want && $1=="fpr" {print $10; want=0}')
+    [[ $actual == "$fingerprint" ]] || die "Unexpected signing key from $url."
+    gpg --batch --yes --dearmor -o "$work/key.gpg" "$work/key"
+    install -o root -g root -m 0644 "$work/key.gpg" "$target"
 }
+install -d -m 0755 /etc/apt/keyrings
+install_key https://deb.en.anyone.tech/anon.asc DC73B31AA1F797B180A87CBC7571AA42A0CBEFE9 /etc/apt/keyrings/anyone-stick-anon.gpg
+install_key https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key 6F71F525282841EEDAF851B42F59B5F99B1BE0B4 /etc/apt/keyrings/anyone-stick-node.gpg
+anyone_list=/etc/apt/sources.list.d/anon.list
+save_original "$anyone_list"
+echo 'deb [arch=arm64 signed-by=/etc/apt/keyrings/anyone-stick-anon.gpg] https://deb.en.anyone.tech anon-live-bookworm main' > "$anyone_list"
+# Previous NodeSource setup scripts used either one-line or deb822 files.
+for old in /etc/apt/sources.list.d/nodesource.list /etc/apt/sources.list.d/nodesource.sources; do
+    if [[ -f $old ]] && grep -q 'deb.nodesource.com/node_' "$old"; then
+        save_original "$old"
+        rm -- "$old"
+    fi
+done
+echo 'deb [arch=arm64 signed-by=/etc/apt/keyrings/anyone-stick-node.gpg] https://deb.nodesource.com/node_24.x nodistro main' \
+    > /etc/apt/sources.list.d/anyone-stick-node.list
+apt-get -o APT::Update::Error-Mode=any update
 
-if ! command -v anon &>/dev/null; then
-  log "Adding Anyone APT repository (official source)..."
-
-  getent hosts deb.en.anyone.tech >/dev/null 2>&1 \
-    || error "Could not resolve deb.en.anyone.tech. Check DNS/network and try again."
-
-  wget -qO- "${ANYONE_REPO_BASE}/anon.asc" > "$ANYONE_KEYRING" \
-    || error "Failed to download Anyone signing key from ${ANYONE_REPO_BASE}/anon.asc"
-
-  chmod 644 "$ANYONE_KEYRING"
-
-  if configure_anyone_repo "$ANYONE_SUITE_PRIMARY"; then
-    ok "Anyone APT repo configured: $ANYONE_SUITE_PRIMARY"
-  elif [[ "$ANYONE_SUITE_PRIMARY" != "$ANYONE_SUITE_FALLBACK" ]] && configure_anyone_repo "$ANYONE_SUITE_FALLBACK"; then
-    ok "Anyone APT repo configured via fallback: $ANYONE_SUITE_FALLBACK"
-  else
-    error "Could not configure the Anyone APT repository for ${VERSION_CODENAME} or fallback ${ANYONE_SUITE_FALLBACK}."
-  fi
-
-  apt-get update -qq
-
-  # Pre-accept the Anyone license agreement (required for non-interactive install)
-  export DEBIAN_FRONTEND=noninteractive
-  echo "anon anon/terms boolean true" | debconf-set-selections
-
-  apt-get install -y anon \
-    || error "Failed to install anon."
-
-  ok "anon installed: $(anon --version 2>&1 | head -1)"
-else
-  ok "anon already installed: $(anon --version 2>&1 | head -1)"
-fi
-
-# Verify debian-anon user and /var/lib/anon exist (created by package postinst)
-id debian-anon &>/dev/null \
-  || error "debian-anon user missing — is the anon package installed correctly?"
-[[ -d /var/lib/anon ]] \
-  || error "/var/lib/anon missing — is the anon package installed correctly?"
-
-# Deploy anonrc to the path used by anon@default and keep /etc/anonrc as a compatibility symlink for the portal
-mkdir -p /etc/anon
-copy_file "anonrc" "/etc/anon/anonrc" 644
-ln -sfn /etc/anon/anonrc /etc/anonrc
-ok "Linked: /etc/anonrc -> /etc/anon/anonrc"
-
-# Ensure correct ownership of anon data + log directories
-chown -R debian-anon:debian-anon /var/lib/anon
-mkdir -p /var/log/anon
-chown debian-anon:debian-anon /var/log/anon
-
-# Enable anon now; the service itself will create its runtime state on boot.
-systemctl enable anon
-ok "anon configuration complete"
-
-# =============================================================================
-# 4 -- Node.js & Circuit Manager
-# =============================================================================
-section "4/9 - Node.js & Circuit Manager"
-
-if ! command -v node &>/dev/null || [[ $(node --version | cut -d. -f1 | tr -d 'v') -lt 20 ]]; then
-  log "Installing Node.js 20 LTS..."
-  curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
-  apt-get install -y nodejs
-fi
-ok "Node.js: $(node --version)"
-
-mkdir -p "$CM_DIR"
-
-copy_file "server.mjs" "$CM_DIR/server.mjs" 644
-
-cat > "$CM_DIR/package.json" << 'PKGJSON'
-{
-  "name": "anyone-circuit-manager",
-  "version": "1.0.0",
-  "type": "module",
-  "main": "server.mjs",
-  "dependencies": {
-    "express": "^4.18.2",
-    "@anyone-protocol/anyone-client": "github:anyone-protocol/anon-protocol-npm#feature/vpn-state-manager"
-  }
+repo_version() {
+    apt-cache madison "$1" | awk -F '|' -v repo="$2" 'index($3,repo) && !found {
+        gsub(/[[:space:]]/, "", $2); print $2; found=1
+    }'
 }
-PKGJSON
+anon_version=$(repo_version anon https://deb.en.anyone.tech)
+node_version=$(repo_version nodejs https://deb.nodesource.com/node_24.x)
+if [[ -z $anon_version ]] || ! dpkg --compare-versions "$anon_version" ge 0.4.10.2; then
+    die 'Expected anon 0.4.10.2 or newer in the signed ARM64 Bookworm repository.'
+fi
+[[ $node_version == 24.* ]] || die 'Node.js 24 package unavailable.'
+printf 'anon anon/terms boolean true\n' | debconf-set-selections
+apt-get install -y --download-only "anon=$anon_version" "nodejs=$node_version"
+apt-get install -y "nodejs=$node_version"
+[[ $(/usr/bin/node -p 'process.versions.node.split(".")[0]') == 24 ]] || die 'Expected /usr/bin/node 24.'
 
-log "Running npm install in circuit manager directory..."
-rm -rf "$CM_DIR/node_modules" "$CM_DIR/package-lock.json"
-cd "$CM_DIR" && npm install --omit=dev --no-fund --no-audit || error "npm install failed in $CM_DIR"
-cd - > /dev/null
-
+for account in anyone-build anyone-circuit anyone-portal; do
+    if ! id "$account" >/dev/null 2>&1; then
+        useradd --system --user-group --no-create-home --home-dir /nonexistent \
+            --shell /usr/sbin/nologin "$account"
+    fi
+done
+install -d -o root -g root -m 0755 "$prefix" "$prefix/releases"
+# Build as an unprivileged user in a private, fresh directory. Existing deploys
+# (including user-owned portal files from older installers) are never executed.
+chmod 0711 "$work"
+build="$work/build"
+install -d -o anyone-build -g anyone-build -m 0700 "$build" "$build/circuit-manager"
+install -m 0644 "$repo"/{server.mjs,package.json,package-lock.json} "$build/circuit-manager/"
 (
-  cd "$CM_DIR"
-  node --input-type=module -e "import * as Anyone from '@anyone-protocol/anyone-client'; const k = Object.keys(Anyone); if (!k.includes('StateManager') || !k.includes('VPNManager')) { console.error('Exports:', k.sort().join(', ')); process.exit(1); }"
-)   && ok "anyone-client exports StateManager and VPNManager"   || error "Installed anyone-client package does not export StateManager/VPNManager"
+    cd "$build/circuit-manager"
+    as_builder=(runuser -u anyone-build -- env HOME="$build")
+    "${as_builder[@]}" /usr/bin/npm ci --omit=dev --ignore-scripts --no-fund --no-audit
+    "${as_builder[@]}" /usr/bin/npm run build:sdk
+    "${as_builder[@]}" /usr/bin/node --input-type=module -e \
+        'import {StateManager, VPNManager} from "@anyone-protocol/anyone-client"; if (!StateManager || !VPNManager) process.exit(1)'
+)
+/usr/bin/node --check "$build/circuit-manager/server.mjs"
+release=$(mktemp -d "$prefix/releases/stick.XXXXXXXX")
+install -d -m 0755 "$release/portal/static"
+cp -a -- "$build/circuit-manager" "$release/"
+chown -hR root:root "$release/circuit-manager"
+chmod 0755 "$release" "$release/circuit-manager"
+install -m 0644 "$repo/app.py" "$release/portal/app.py"
+install -m 0644 "$repo/logo.png" "$release/portal/static/logo.png"
+/usr/bin/python3 -m py_compile "$release/portal/app.py"
 
-# anon cache directory
-mkdir -p /root/.anon-cache
-
-# Syntax check
-node --check "$CM_DIR/server.mjs" \
-  && ok "server.mjs syntax OK" \
-  || error "server.mjs has syntax errors!"
-
-copy_file "anyone-stick-circuit-manager.service" \
-  "$SYSTEMD_DIR/anyone-stick-circuit-manager.service" 644
-
-# =============================================================================
-# 5 -- Portal (Flask / Gunicorn)
-# =============================================================================
-section "5/9 - Portal (Flask / Gunicorn)"
-
-mkdir -p "$PORTAL_DIR"
-copy_file "app.py" "$PORTAL_DIR/app.py" 644
-
-mkdir -p "$PORTAL_DIR/static"
-if [[ -f "$SCRIPT_DIR/logo.png" ]]; then
-  copy_file "logo.png" "$PORTAL_DIR/static/logo.png" 644
-elif curl -fsSL --head "$REPO_RAW/logo.png" &>/dev/null; then
-  copy_file "logo.png" "$PORTAL_DIR/static/logo.png" 644
-else
-  warn "logo.png not found in repo -- skipping (portal will work without it)"
-fi
-
-python3 -m venv "$PORTAL_DIR/venv"
-"$PORTAL_DIR/venv/bin/pip" install --quiet --upgrade pip
-"$PORTAL_DIR/venv/bin/pip" install --quiet \
-  flask "gunicorn[gthread]" requests
-ok "Python dependencies installed"
-
-ln -sf "$PORTAL_DIR/venv/bin/gunicorn" /usr/local/bin/gunicorn
-ok "gunicorn symlinked -> /usr/local/bin/gunicorn"
-
-if [[ -n "${PRIMARY_USER:-}" ]] && id "$PRIMARY_USER" >/dev/null 2>&1; then
-  chown -R "$PRIMARY_USER":"$PRIMARY_USER" "$PORTAL_DIR"
-  ok "Portal ownership set to ${PRIMARY_USER}:${PRIMARY_USER}"
-else
-  warn "Could not set portal ownership to a primary user; keeping current ownership"
-fi
-
-# =============================================================================
-# 6 -- Shell Scripts
-# =============================================================================
-section "6/9 - Shell Scripts"
-
-for script in \
-  "mode_normal.sh" \
-  "mode_privacy.sh" \
-  "anyone_killswitch.sh"
-do
-  copy_file "$script" "$BIN_DIR/$script" 755
+# Preserve any operator configuration and only then hand over the old daemon.
+# Record exactly the managed files and services touched beyond this point. Keep
+# the per-run recovery directory on failure, including when a service fails to restart.
+recovery=$(mktemp -d "$backup/upgrade.XXXXXXXX")
+managed=(/etc/anon/anonrc /etc/anonrc /usr/local/bin/anon "$boot/config.txt"
+         /etc/modules-load.d/anyone-stick.conf /etc/NetworkManager/conf.d/90-anyone-stick-usb.conf
+         /etc/dnsmasq.conf /etc/dnsmasq.d/usb0.conf /etc/systemd/system/dnsmasq.service.d/anyone-stick.conf
+         /etc/sudoers.d/anyone-stick /etc/anyone-stick/portal-password "$prefix/current"
+         /usr/local/libexec/anyone-portal-credentials /usr/local/libexec/anyone-portal-helper
+         /var/lib/anyone-stick/desired_mode /var/lib/anyone-stick/killswitch_active
+         /var/lib/anyone-stick/privacy_verified)
+for file in "${units[@]}"; do managed+=("/etc/systemd/system/$file"); done
+for file in "${scripts[@]}"; do managed+=("/usr/local/bin/$file"); done
+for path in "${managed[@]}"; do
+    if [[ -e $path || -L $path ]]; then
+        [[ ! -d $path || -L $path ]] || die "Unexpected directory at $path."
+        dest="$recovery/files$path"
+        install -d -m 0700 "$(dirname "$dest")"
+        cp -a -- "$path" "$dest"
+    fi
+done
+services=("${units[@]}" anon.service anon@default.service dnsmasq.service)
+runtime_services=()
+active_before=()
+declare -A enabled_before
+for service in "${services[@]}"; do
+    enabled_before[$service]=$(systemctl is-enabled "$service" 2>/dev/null || true)
+    # The installer only changes the gadget's unit file and boot enablement.
+    # Preserve the bound configfs device, including during recovery.
+    if [[ $service == usb-gadget.service ]]; then continue; fi
+    runtime_services+=("$service")
+    if systemctl is-active --quiet "$service"; then active_before+=("$service"); fi
 done
 
-cat > "$BIN_DIR/start_anyone_stack.sh" <<'STARTSCRIPT'
-#!/bin/bash
-set -euo pipefail
-
-log() { echo "[boot] $*"; }
-
-PORTAL_DIR="/opt/anyone-stick/portal"
-if [[ ! -f "$PORTAL_DIR/app.py" && -f "/home/pi/portal/app.py" ]]; then
-  PORTAL_DIR="/home/pi/portal"
-fi
-
-if [[ -e /sys/class/leds/default-on/trigger ]]; then
-  echo timer > /sys/class/leds/default-on/trigger 2>/dev/null || true
-fi
-
-if [[ ! -f /var/lib/anyone-stick/privacy_verified ]]; then
-  if [[ -x /usr/local/bin/mode_normal.sh ]]; then
-    /usr/local/bin/mode_normal.sh >/dev/null 2>&1 || true
-  fi
-fi
-
-for i in $(seq 1 60); do
-  ip link show usb0 &>/dev/null && break
-  sleep 0.5
+rollback() {
+    local path service state failed=0
+    for service in "${runtime_services[@]}"; do
+        if systemctl is-active --quiet "$service"; then systemctl stop "$service" || failed=1; fi
+    done
+    for service in "${services[@]}"; do
+        state=$(systemctl is-enabled "$service" 2>/dev/null || true)
+        if [[ $state == enabled && ${enabled_before[$service]} != enabled ]]; then
+            systemctl disable "$service" || failed=1
+        fi
+    done
+    for path in "${managed[@]}"; do
+        rm -f -- "$path" || { failed=1; continue; }
+        if [[ -e $recovery/files$path || -L $recovery/files$path ]]; then
+            cp -a -- "$recovery/files$path" "$path" || failed=1
+        fi
+    done
+    systemctl daemon-reload || failed=1
+    nmcli general reload conf || failed=1
+    for service in "${services[@]}"; do
+        if [[ ${enabled_before[$service]} == enabled ]]; then systemctl enable "$service" || failed=1; fi
+    done
+    if (( ${#active_before[@]} )); then systemctl start "${active_before[@]}" || failed=1; fi
+    return "$failed"
+}
+transaction=true
+save_original /etc/anon/anonrc
+save_original /etc/anonrc
+for service in anyone-stick-portal.socket anyone-stick-portal.service \
+        anyone-stick-privacy-restore.service anyone-stick-circuit-manager.service anyone-stick.service anon@default.service; do
+    if systemctl is-active --quiet "$service"; then systemctl stop "$service"; fi
 done
-
-if ! ip link show usb0 &>/dev/null; then
-  log "ERROR: usb0 not found after 30s"
-  exit 1
+# Capture the old live firewall state before a reboot loses V5's in-memory mode.
+install -o root -g root -m 0644 "$repo/anyone_routing.sh" "$work/routing.sh"
+(
+    source "$work/routing.sh"
+    lock_routing
+    initialize_state
+    unlock_routing
+)
+apt-get install -y "anon=$anon_version"
+# The package post-install may have started its default instance with the old file.
+systemctl stop anon@default.service
+dpkg --compare-versions "$(dpkg-query -W -f='${Version}' anon)" ge 0.4.10.2 ||
+    die 'The required anon package was not installed.'
+[[ -x /usr/bin/anon ]] || die 'Missing /usr/bin/anon.'
+if [[ -f /usr/local/bin/anon && ! /usr/local/bin/anon -ef /usr/bin/anon ]]; then
+    save_original /usr/local/bin/anon
+    old_anon="$backup/usr/local/bin/anon"
+    if ! cmp -s /usr/local/bin/anon "$old_anon"; then
+        other_anon=$(mktemp "$old_anon.XXXXXXXX")
+        cp --preserve=mode,timestamps /usr/local/bin/anon "$other_anon"
+    fi
+    rm -- /usr/local/bin/anon
 fi
+install -d -m 0755 /etc/anon
+install -o root -g root -m 0644 "$repo/anonrc" /etc/anon/anonrc
+ln -sfn /etc/anon/anonrc /etc/anonrc
+/usr/bin/anon --defaults-anonrc /usr/share/anon/anon-service-defaults-anonrc -f /etc/anon/anonrc --verify-config
 
-ip addr flush dev usb0 2>/dev/null || true
-ip addr add 192.168.7.1/24 dev usb0 2>/dev/null || true
-ip link set usb0 up
-systemctl restart dnsmasq
-log "usb0 configured and dnsmasq restarted"
-
-if [[ ! -f "$PORTAL_DIR/app.py" ]]; then
-  log "ERROR: portal app missing at $PORTAL_DIR/app.py"
-  exit 1
+# Retain the SD card's PARTUUID, its original cmdline and model-specific overlays.
+# Module loading can be configured independently of the boot command line.
+save_original "$boot/config.txt"
+awk -f "$repo/boot-config.awk" "$boot/config.txt" > "$work/config.txt"
+if ! cmp -s "$work/config.txt" "$boot/config.txt"; then
+    # Rename within the boot filesystem so an interrupted copy preserves the old file.
+    boot_tmp=$(mktemp "$boot/.anyone-config.XXXXXX")
+    cat "$work/config.txt" > "$boot_tmp"
+    mv -fT -- "$boot_tmp" "$boot/config.txt"
 fi
+printf 'dwc2\nlibcomposite\n' > /etc/modules-load.d/anyone-stick.conf
 
-pkill -f "gunicorn.*app:app" 2>/dev/null || true
-sleep 0.5
+install -d -m 0755 /etc/NetworkManager/conf.d
+cat > /etc/NetworkManager/conf.d/90-anyone-stick-usb.conf <<'NM'
+[device-anyone-stick-usb]
+match-device=interface-name:usb0
+managed=0
+NM
+systemctl enable --now NetworkManager
+nmcli general reload conf
 
-if command -v gunicorn >/dev/null 2>&1; then
-  nohup gunicorn --bind 0.0.0.0:80     --workers 1     --threads 4     --timeout 0     --worker-class gthread     --chdir "$PORTAL_DIR"     app:app >/var/log/anyone-stick-gunicorn.log 2>&1 &
-elif [[ -x "$PORTAL_DIR/venv/bin/python" ]]; then
-  nohup "$PORTAL_DIR/venv/bin/python" "$PORTAL_DIR/app.py" >/var/log/anyone-stick-portal.log 2>&1 &
-else
-  nohup python3 "$PORTAL_DIR/app.py" >/var/log/anyone-stick-portal.log 2>&1 &
-fi
-log "portal started from $PORTAL_DIR"
-
-for i in $(seq 1 30); do
-  if nmcli -t -f STATE general 2>/dev/null | grep -q '^connected$'; then
-    log "NetworkManager reports connected"
-    break
-  fi
-  sleep 1
-done
-
-if [[ -f /var/lib/anyone-stick/privacy_verified ]]; then
-  log "Restoring PRIVACY mode"
-  if [[ -x /usr/local/bin/mode_privacy.sh ]]; then
-    nohup /usr/local/bin/mode_privacy.sh >/var/log/anyone-stick-privacy-restore.log 2>&1 &
-  fi
-else
-  log "Normal mode (no privacy marker)"
-  if [[ -x /usr/local/bin/anyone_killswitch.sh ]]; then
-    /usr/local/bin/anyone_killswitch.sh off >/dev/null 2>&1 || true
-  fi
-fi
-
-exec bash -c 'trap : TERM INT; while true; do sleep 3600; done'
-STARTSCRIPT
-chmod 755 "$BIN_DIR/start_anyone_stack.sh"
-ok "Deployed: $BIN_DIR/start_anyone_stack.sh"
-
-mkdir -p "$STATE_DIR"
-ok "State directory: $STATE_DIR"
-
-# =============================================================================
-# 7 -- dnsmasq for USB Interface
-# =============================================================================
-section "7/9 - dnsmasq (DHCP for USB client)"
-
-if [[ -f /etc/dnsmasq.conf ]]; then
-  sed -i 's/^#conf-dir/conf-dir/' /etc/dnsmasq.conf 2>/dev/null || true
-fi
-
-cat > /etc/dnsmasq.d/usb0.conf << 'DNSMASQ'
+# Main's V5 installer replaced the entire dnsmasq.conf; remove precisely its
+# original configuration after backing it up, so DHCP ranges cannot overlap.
+cat > "$work/legacy-dnsmasq" <<'LEGACY'
 interface=usb0
 bind-interfaces
-dhcp-range=192.168.7.100,192.168.7.200,12h
-dhcp-option=3,192.168.7.1
-dhcp-option=6,192.168.7.1
-log-queries
-DNSMASQ
-
-systemctl disable dnsmasq 2>/dev/null || true
-ok "dnsmasq configured (started manually by stack script)"
-
-# =============================================================================
-# 8 -- nginx (disable -- portal binds port 80 directly via gunicorn)
-# =============================================================================
-section "8/9 - nginx"
-
-if systemctl is-enabled --quiet nginx 2>/dev/null; then
-  systemctl disable --now nginx
-  ok "nginx disabled (portal uses port 80 directly via gunicorn)"
-else
-  ok "nginx was not active"
+dhcp-range=192.168.7.2,192.168.7.10,255.255.255.0,12h
+address=/anyone.stick/192.168.7.1
+server=8.8.8.8
+LEGACY
+if cmp -s /etc/dnsmasq.conf "$work/legacy-dnsmasq"; then
+    save_original /etc/dnsmasq.conf
+    printf '# Anyone Stick USB options are in /etc/dnsmasq.d/usb0.conf\n' > /etc/dnsmasq.conf
 fi
+install -d -m 0755 /etc/dnsmasq.d
+save_original /etc/dnsmasq.d/usb0.conf
+cat > /etc/dnsmasq.d/usb0.conf <<'DNS'
+interface=usb0
+except-interface=lo
+bind-interfaces
+dhcp-range=192.168.7.2,192.168.7.10,255.255.255.0,12h
+dhcp-option=option:router,192.168.7.1
+dhcp-option=option:dns-server,192.168.7.1
+local=/anyone.stick/
+address=/anyone.stick/192.168.7.1
+DNS
+# Debian's packaged systemd helper includes /etc/dnsmasq.d by default.
+/usr/share/dnsmasq/systemd-helper checkconfig
+install -d -m 0755 /etc/systemd/system/dnsmasq.service.d
+printf '[Unit]\nRequires=anyone-stick.service\nAfter=anyone-stick.service\n' > /etc/systemd/system/dnsmasq.service.d/anyone-stick.conf
 
-# =============================================================================
-# 9 -- Enable Systemd Services
-# =============================================================================
-section "9/9 - Enable Systemd Services"
-
-copy_file "anyone-stick.service" "$SYSTEMD_DIR/anyone-stick.service" 644
-
-systemctl daemon-reload
-
-for svc in \
-  usb-gadget.service \
-  anon.service \
-  anyone-stick-circuit-manager.service \
-  anyone-stick.service
-do
-  systemctl enable "$svc"
-  ok "Enabled: $svc"
+install -d -o root -g root -m 0755 /usr/local/bin /usr/local/libexec /var/lib/anyone-stick
+install -d -o root -g anyone-portal -m 0750 /etc/anyone-stick
+for file in "${scripts[@]}"; do install -o root -g root -m 0755 "$repo/$file" "/usr/local/bin/$file"; done
+for file in anyone-portal-helper anyone-portal-credentials; do
+    install -o root -g root -m 0755 "$repo/$file" "/usr/local/libexec/$file"
 done
+install -o root -g root -m 0440 "$repo/anyone-stick.sudoers" /etc/sudoers.d/anyone-stick
+/usr/local/libexec/anyone-portal-credentials
+for file in "${units[@]}"; do install -o root -g root -m 0644 "$repo/$file" "/etc/systemd/system/$file"; done
 
-# =============================================================================
-# Summary
-# =============================================================================
-echo ""
-echo -e "${GREEN}+==============================================+${NC}"
-echo -e "${GREEN}|     Anyone Stick -- Installation complete     |${NC}"
-echo -e "${GREEN}+==============================================+${NC}"
-echo -e "${GREEN}|${NC}  Please reboot now:                          ${GREEN}|${NC}"
-echo -e "${GREEN}|${NC}  ${YELLOW}sudo reboot${NC}                                   ${GREEN}|${NC}"
-echo -e "${GREEN}|${NC}                                              ${GREEN}|${NC}"
-echo -e "${GREEN}|${NC}  After reboot, verify:                       ${GREEN}|${NC}"
-echo -e "${GREEN}|${NC}  ${BLUE}sudo systemctl status anyone-stick${NC}          ${GREEN}|${NC}"
-echo -e "${GREEN}|${NC}  ${BLUE}curl http://192.168.7.1/api/anyone/proof${NC}     ${GREEN}|${NC}"
-echo -e "${GREEN}+==============================================+${NC}"
+# Publish a fully built release with one rename, retaining the previous release
+# for a rollback. A rerun removes older, installer-generated releases only.
+previous=$(readlink -f "$prefix/current" || true)
+ln -s "$release" "$prefix/.current-$$"
+mv -Tf -- "$prefix/.current-$$" "$prefix/current"
+published=true
+systemctl daemon-reload
+systemctl enable anon.service dnsmasq.service usb-gadget.service anyone-stick.service \
+    anyone-stick-circuit-manager.service anyone-stick-privacy-restore.service anyone-stick-portal.socket
+transaction=false
+rm -rf -- "$recovery"
+for old in "$prefix"/releases/stick.*; do
+    [[ $old == "$release" || $old == "$previous" ]] || rm -rf -- "$old"
+done
+printf 'Installation complete. Reboot the Pi to apply the USB and routing changes.\n'
+printf 'USB portal: http://192.168.7.1/ (admin). Read the password with sudo cat /etc/anyone-stick/portal-password\n'
