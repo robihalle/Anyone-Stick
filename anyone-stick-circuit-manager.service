@@ -1,0 +1,25 @@
+[Unit]
+Description=Anyone Stick circuit manager
+Wants=anon@default.service
+After=anon@default.service
+
+[Service]
+User=anyone-circuit
+Group=anyone-circuit
+SupplementaryGroups=debian-anon
+StateDirectory=anyone-circuit
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/anyone-circuit
+Environment=MGR_COOKIE_PATH=/run/anon/control.authcookie
+Environment=MGR_HOST=127.0.0.1
+WorkingDirectory=/opt/anyone-stick/current/circuit-manager
+ExecStart=/usr/bin/node server.mjs
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

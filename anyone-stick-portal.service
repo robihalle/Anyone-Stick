@@ -1,0 +1,16 @@
+[Unit]
+Description=Anyone Stick management portal
+Requires=anyone-stick-portal.socket
+After=anyone-stick-portal.socket
+
+[Service]
+User=anyone-portal
+Group=anyone-portal
+RuntimeDirectory=anyone-stick-portal
+RuntimeDirectoryMode=0700
+WorkingDirectory=/opt/anyone-stick/current/portal
+ExecStartPre=+/usr/local/libexec/anyone-portal-credentials
+# Gunicorn automatically consumes the socket supplied by systemd.
+ExecStart=/usr/bin/gunicorn --workers 1 --threads 4 --timeout 120 app:app
+Restart=on-failure
+RestartSec=3

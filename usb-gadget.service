@@ -1,0 +1,12 @@
+[Unit]
+Description=Anyone Stick USB network gadget
+After=systemd-modules-load.service
+Before=anyone-stick.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/usb_gadget_setup.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

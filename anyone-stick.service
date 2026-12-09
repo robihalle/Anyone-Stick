@@ -1,12 +1,14 @@
 [Unit]
-Description=Anyone Stick Master
-After=network.target usb-gadget.service
+Description=Anyone Stick USB routing and address
 Requires=usb-gadget.service
+After=usb-gadget.service nftables.service netfilter-persistent.service systemd-sysctl.service
+Before=dnsmasq.service anyone-stick-portal.socket
 
 [Service]
+Type=oneshot
 ExecStart=/usr/local/bin/start_anyone_stack.sh
-Restart=always
-User=root
+ExecStartPost=/usr/local/libexec/anyone-portal-credentials
+RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target

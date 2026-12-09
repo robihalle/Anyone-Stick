@@ -1,28 +1,52 @@
 #!/bin/bash
-echo "Starte finale Systemreinigung für Gold Master..."
+# Run from the local console of the image-building Pi.
+set -euo pipefail
+export LC_ALL=C
 
-# 1. WLAN-Profile neutralisieren (außer dem USB-Gateway)
-for con in $(nmcli -t -f NAME con show); do
-    if [ "$con" != "Stick-Gateway" ] && [ "$con" != "lo" ]; then
-        echo "Lösche Profil: $con"
-        sudo nmcli con delete "$con"
+# UUIDs are unambiguous even for duplicate profile names or embedded whitespace.
+list_profiles() { nmcli --terse --fields UUID connection show; }
+keep_profile() {
+    local uuid="$1" kind name
+    kind=$(nmcli -g connection.type connection show uuid "$uuid") || return 2
+    name=$(nmcli -g connection.id connection show uuid "$uuid") || return 2
+    [[ "$kind" == loopback || ( "$kind" == 802-3-ethernet && "$name" == Stick-Gateway ) ]]
+}
+
+clear_network_profiles() {
+    local profiles uuid rc
+    profiles=$(list_profiles)
+    while IFS= read -r uuid; do
+        [[ -n "$uuid" ]] || continue
+        if keep_profile "$uuid"; then continue; else rc=$?; fi
+        (( rc == 1 )) || return "$rc"
+        nmcli connection delete uuid "$uuid"
+    done <<< "$profiles"
+
+    profiles=$(list_profiles)
+    while IFS= read -r uuid; do
+        [[ -n "$uuid" ]] || continue
+        keep_profile "$uuid" || { echo "Unexpected saved network profile; image preparation stopped." >&2; return 1; }
+    done <<< "$profiles"
+}
+
+main() {
+    if (( EUID != 0 )); then
+        echo "Run this script as root on the image-building Pi." >&2
+        exit 1
     fi
-done
+    clear_network_profiles
+    systemctl stop anyone-stick-portal.socket anyone-stick-portal.service \
+        anyone-stick-privacy-restore.service anyone-stick-circuit-manager.service \
+        anyone-stick.service anon@default.service
+    hostnamectl set-hostname anyone-stick
+    rm -f -- /etc/anyone-stick/portal-password
+    rm -f -- /root/.bash_history /home/*/.bash_history
+    rm -f -- /var/log/*.log /root/.anon/cached-* /var/lib/anon/cached-*
+    journalctl --rotate
+    journalctl --vacuum-time=1s
+    apt-get clean
+    sync
+    systemctl poweroff
+}
 
-# 2. Hostname auf Standard setzen
-sudo hostnamectl set-hostname anyone-stick
-
-# 3. Logs, Cache und temporäre Daten leeren
-sudo systemctl stop anyone-stick 2>/dev/null
-sudo rm -rf /var/log/*.log
-sudo rm -rf /var/log/journal/*
-sudo rm -rf /root/.anon/cached-*
-sudo apt-get clean
-
-# 4. Bash-History für alle User (pi & root) leeren
-cat /dev/null > ~/.bash_history
-history -c
-
-# 5. Dateisystem-Sync und harter Shutdown
-echo "Bereinigung abgeschlossen. Der Pi schaltet sich jetzt aus..."
-sudo sync && sudo poweroff -f
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

@@ -5,97 +5,103 @@
 # Circuits are managed by the Node circuit-manager (VPN/StateManager).
 # ============================================================================
 
-from flask import Flask, request, jsonify, render_template_string, redirect
 from pathlib import Path
-import subprocess, time, os, json, re, signal, uuid
+import hmac
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import threading
+import time
 import urllib.parse
+import uuid
+
+from flask import Flask, abort, jsonify, redirect, render_template_string, request
 
 app = Flask(__name__, static_folder="static")
-
-# ──────────────────────────────────────────────
-# Node circuit-manager base URL
-# ──────────────────────────────────────────────
+app.config["MAX_CONTENT_LENGTH"] = 8192
+PASSWORD_FILE = Path("/etc/anyone-stick/portal-password")
+STATE_DIR = Path("/var/lib/anyone-stick")
+VERIFIED = Path("/run/anyone-stick/privacy_verified")
+HELPER = "/usr/local/libexec/anyone-portal-helper"
 CIRCUIT_MGR_BASE = os.environ.get("CIRCUIT_MGR_BASE", "http://127.0.0.1:8787").rstrip("/")
 
-def _exit_country_from_manager() -> str:
-    """
-    Authoritative exit country comes from the Node circuit-manager (/status).
-    Falls back to AUTO if unavailable.
-    """
+
+def _csrf_token(password):
+    return hmac.digest(password.encode(), b"anyone-stick portal csrf v1", "sha256").hex()
+
+
+@app.before_request
+def authenticate():
     try:
-        # Prefer internal helper if present
-        if "_cm_request" in globals():
-            r = _cm_request("/status", method="GET", payload=None, timeout=2.0)
-            if isinstance(r, dict):
-                ecs = r.get("exitCountries") or []
-                if isinstance(ecs, list) and ecs:
-                    cc = str(ecs[0] or "").strip().upper()
-                    return cc or "AUTO"
-                return "AUTO"
-        # Fallback: stdlib urllib (no requests dependency)
-        import urllib.request, json as _json
-        base = globals().get("CIRCUIT_MGR_BASE", "http://127.0.0.1:8787").rstrip("/")
-        with urllib.request.urlopen(base + "/status", timeout=2.0) as resp:
-            data = _json.loads(resp.read().decode("utf-8","replace"))
-        ecs = data.get("exitCountries") or []
-        if isinstance(ecs, list) and ecs:
-            cc = str(ecs[0] or "").strip().upper()
-            return cc or "AUTO"
-    except Exception:
-        pass
-    return "AUTO"
+        password = PASSWORD_FILE.read_text(encoding="ascii").strip()
+    except OSError:
+        abort(503)
+    if not password:
+        abort(503)
+    auth = request.authorization
+    if not (auth and auth.type.lower() == "basic" and auth.username == "admin"
+            and hmac.compare_digest((auth.password or "").encode(), password.encode())):
+        return ("Authentication required", 401, {"WWW-Authenticate": 'Basic realm="Anyone Stick"'})
+    if request.method == "POST":
+        token = request.headers.get("X-CSRF-Token") or request.form.get("csrf_token") or ""
+        if not hmac.compare_digest(token.encode(), _csrf_token(password).encode()):
+            abort(403)
 
 
-# ──────────────────────────────────────────────
-# Files / scripts
-# ──────────────────────────────────────────────
-ANONRC_PATH = os.environ.get("ANONRC_PATH", "/etc/anonrc")
-KILLSWITCH_SCRIPT = os.environ.get("KILLSWITCH_SCRIPT", "/usr/local/bin/anyone_killswitch.sh")
+@app.after_request
+def protect_response(response):
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
-# ──────────────────────────────────────────────
-# Mode switch runner (async, non-blocking)
-# ──────────────────────────────────────────────
-MODE_STATE_PATH = os.environ.get("MODE_STATE_PATH", "/run/anyone-stick-mode.json")
 
-def _mode_write(state: dict):
-    try:
-        Path(MODE_STATE_PATH).write_text(json.dumps(state), encoding="utf-8")
-    except Exception:
-        pass
+@app.get("/api/session")
+def session_info():
+    return jsonify(csrf_token=_csrf_token(request.authorization.password))
 
-def _mode_read():
-    try:
-        return json.loads(Path(MODE_STATE_PATH).read_text(encoding="utf-8"))
-    except Exception:
-        return {"running": False}
 
-def _run_mode_async(kind: str):
-    """
-    Runs mode_privacy.sh / mode_normal.sh asynchronously using systemd-run.
-    Returns run_id immediately. UI can poll /api/mode/switch to see progress.
-    """
-    run_id = str(uuid.uuid4())[:8]
-    unit = f"anyone-stick-mode-{kind}-{run_id}"
-    script = "/usr/local/bin/mode_privacy.sh" if kind == "privacy" else "/usr/local/bin/mode_normal.sh"
-    _mode_write({"running": True, "kind": kind, "run_id": run_id, "unit": unit, "ts": time.time(), "exit": None})
+def _exit_country_from_manager():
+    status = _cm_status_cached()
+    countries = status.get("exitCountries") or []
+    return str(countries[0]).upper() if countries else "AUTO"
 
-    # Start transient unit; do NOT block request
-    # We rely on systemd to capture logs and exit status.
-    try:
-        subprocess.Popen([
-            "sudo", "systemd-run",
-            "--unit", unit,
-            "--collect",
-            "--no-ask-password",
-            script
-        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception as e:
-        _mode_write({"running": False, "kind": kind, "run_id": run_id, "unit": unit, "ts": time.time(), "exit": -1, "error": str(e)})
+
+_mode_lock = threading.Lock()
+_mode_state = {"running": False}
+
+
+def _run_helper(action, *, data=None, timeout=40):
+    return subprocess.run(
+        ["/usr/bin/sudo", "-n", HELPER, action],
+        input=json.dumps(data) if data is not None else "",
+        capture_output=True, text=True, timeout=timeout, check=True,
+    ).stdout
+
+
+def _run_mode_async(kind):
+    with _mode_lock:
+        if _mode_state["running"]:
+            abort(409, "A mode change is in progress")
+        run_id = uuid.uuid4().hex
+        _mode_state.update(running=True, kind=kind, run_id=run_id, exit=None, error=None)
+
+    def switch():
+        try:
+            _run_helper("mode-" + kind, timeout=300)
+            error = None
+        except (OSError, subprocess.SubprocessError):
+            error = "Mode change failed. Check the routing service log."
+        with _mode_lock:
+            _mode_state.update(running=False, exit=1 if error else 0, error=error)
+
+    threading.Thread(target=switch, daemon=True).start()
     return run_id
 
 
-# ──────────────────────────────────────────────
-# Tiny HTTP client (stdlib) to talk to Node
 # ── Status cache (avoid hammering circuit-manager) ──────────
 _status_cache = {"data": None, "ts": 0}
 
@@ -137,43 +143,6 @@ _traffic_offset = {"rx": 0, "tx": 0}
 _traffic_raw_prev = {"rx": 0, "tx": 0, "time": 0.0}
 
 
-def _wait_for_circuit_ready(timeout=30, poll_interval=1.0):
-    """
-    Poll the circuit-manager /wait-ready endpoint (or fallback to /status)
-    until at least one circuit is BUILT, or timeout.
-    Returns True if ready, False if timed out.
-    """
-    import urllib.request, json as _json
-    base = CIRCUIT_MGR_BASE
-
-    # Try the dedicated /wait-ready endpoint first
-    try:
-        url = f"{base}/wait-ready?timeout={int(timeout * 1000)}"
-        req = urllib.request.Request(url)
-        with urllib.request.urlopen(req, timeout=timeout + 5) as resp:
-            data = _json.loads(resp.read().decode("utf-8", "replace"))
-            return bool(data.get("ready", False))
-    except Exception:
-        pass
-
-    # Fallback: poll /status ourselves
-    import time as _time
-    deadline = _time.time() + timeout
-    while _time.time() < deadline:
-        try:
-            with urllib.request.urlopen(f"{base}/status", timeout=3) as resp:
-                data = _json.loads(resp.read().decode("utf-8", "replace"))
-                circuits = data.get("circuits", [])
-                if isinstance(circuits, list) and len(circuits) > 0:
-                    return True
-                # Also check if bootstrapped
-                if data.get("bootstrapped") or data.get("connected"):
-                    return True
-        except Exception:
-            pass
-        _time.sleep(poll_interval)
-    return False
-
 def update_stats():
     global stats, _traffic_offset, _traffic_raw_prev
     try:
@@ -205,164 +174,60 @@ def update_stats():
     return stats
 
 # ──────────────────────────────────────────────
-# Privacy mode detection + (optional) anonrc ExitNodes helper
+# Saved routing intent and current firewall state
 # ──────────────────────────────────────────────
-def _privacy_mode_active() -> bool:
-    """
-    Privacy mode is considered ACTIVE only when:
-    1) the DNAT to 127.0.0.1:9040 is present, AND
-    2) privacy has been VERIFIED (marker file exists).
-    This prevents UI claiming privacy ON when anon isn't ready, and avoids leaving host without internet.
-    """
+def _routing_state():
     try:
-        verified = os.path.exists("/var/lib/anyone-stick/privacy_verified")
-        if not verified:
-            return False
-        return subprocess.run(
-            "sudo iptables -t nat -S PREROUTING | grep -q -- '--to-destination 127.0.0.1:9040'",
-            shell=True, capture_output=True
-        ).returncode == 0
-    except Exception:
-        return False
-def get_current_exit_country():
-    return _exit_country_from_manager()
+        desired = (STATE_DIR / "desired_mode").read_text(encoding="ascii").strip()
+    except OSError:
+        desired = "unknown"
+    blocked = (STATE_DIR / "killswitch_active").exists()
+    verified = desired == "privacy" and VERIFIED.exists()
+    route = "BLOCKED"
+    if not blocked:
+        if verified:
+            route = "ANYONE"
+        elif desired == "normal":
+            route = "DIRECT"
+    return {"desired": desired, "privacy": verified, "routing": route, "killswitch": blocked}
 
-def set_exit_country_anonrc(country_code_upper: str):
-    """Legacy helper: updates /etc/anonrc and SIGHUPs anon.
-    Keep only if you still want anonrc to mirror the UI; Node manager is authoritative.
-    """
-    cc = (country_code_upper or "").strip().upper()
-    if not re.fullmatch(r"[A-Z]{2}|AUTO", cc or ""):
-        raise ValueError("exit country must be 2-letter ISO or AUTO")
 
-    try:
-        with open(ANONRC_PATH, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-    except Exception:
-        lines = []
-
-    new = [l for l in lines if not l.strip().startswith(("ExitNodes", "StrictNodes"))]
-    if new and not new[-1].endswith("\n"):
-        new[-1] += "\n"
-    if cc != "AUTO":
-        new.append(f"ExitNodes {{{cc.lower()}}}\n")
-        new.append("StrictNodes 1\n")
-
-    with open(ANONRC_PATH, "w", encoding="utf-8") as f:
-        f.writelines(new)
-
-    # Reload anon config via SIGHUP (best-effort)
-    try:
-        pid = subprocess.check_output("pgrep -x anon", shell=True, text=True).strip().split("\n")[0]
-        os.kill(int(pid), signal.SIGHUP)
-    except Exception:
-        pass
-
-# ──────────────────────────────────────────────
-# Anyone proof (socks) — lightweight, cached
-# ──────────────────────────────────────────────
-ANYONE_CHECK_URL = "https://check.en.anyone.tech/"
+ANYONE_CHECK_URL = "https://check.en.anyone.tech/api/ip"
 ANYONE_PROOF_TTL_SECONDS = 30
-_anyone_cache = {"ts": 0.0, "connected": False, "ip": "", "reason": "not_checked"}
+_proof_lock = threading.Lock()
+_proof_cache = {}
+
 
 def _anyone_proof_check():
-    global _anyone_cache
-    now = time.time()
-    if (now - float(_anyone_cache.get("ts", 0.0))) < ANYONE_PROOF_TTL_SECONDS:
-        return _anyone_cache
-
-    def run_curl(url: str, max_time: str = "10", connect_timeout: str = "5"):
-        cmd = [
-            "curl", "-sS",
-            "--max-time", max_time,
-            "--connect-timeout", connect_timeout,
-            "--socks5-hostname", "127.0.0.1:9050",
-            url
-        ]
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        body = (r.stdout or "") + "\n" + (r.stderr or "")
-        return r.returncode, body, (r.stdout or "")
-
-    connected = False
-    ip = ""
-    reason = "unknown"
-
-    # 1) Primary check page (nice UX when reachable)
-    rc, body, out = run_curl(ANYONE_CHECK_URL, max_time="10", connect_timeout="5")
-    if rc == 0:
-        if re.search(r"congratulations\.|you\s+can\s+be\s+anyone|connected\s+to\s+anyone", body, re.I):
-            connected = True
-            reason = "connected"
-        elif re.search(r"(sorry\.|not\s+connected).*anyone", body, re.I):
-            connected = False
-            reason = "not_connected"
-        else:
-            # If the page loads via SOCKS, we treat that as connectivity OK
-            connected = True
-            reason = "socks_ok_checkpage"
-
-        m = re.search(r"ip address appears to be:[\s<>/a-zA-Z]*?([0-9a-fA-F\.:]+)", body, re.I)
-        if m:
-            ip = m.group(1).strip()
-    else:
-        reason = f"curl_rc_{rc}"
-
-    # 2) Fallback: fetch public IP via SOCKS (more reliable than a branded check page)
-    if not connected or not ip:
-        for url in ("https://api.ipify.org", "https://ifconfig.me/ip"):
-            rc2, body2, out2 = run_curl(url, max_time="8", connect_timeout="4")
-            cand = (out2 or "").strip()
-            if rc2 == 0 and re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,3}){3}", cand):
-                ip = cand
-                connected = True
-                reason = "socks_ok_ip"
-                break
-            if rc2 != 0 and reason.startswith("curl_rc_"):
-                reason = f"curl_rc_{rc2}"
-
-    # 3) Final fallback: use exit node IP from circuit-manager (no external call needed)
-    if not ip:
+    with _proof_lock:
+        if _proof_cache and time.monotonic() - _proof_cache["ts"] < ANYONE_PROOF_TTL_SECONDS:
+            return dict(_proof_cache)
+        result = {"connected": False, "ip": "", "reason": "unverified"}
         try:
-            import requests as _rq
-            cr = _rq.get("http://127.0.0.1:8787/circuit", timeout=3).json()
-            hops = cr.get("hops") or []
-            exit_hop = next((h for h in hops if (h.get("role") or "").lower() == "exit"), None)
-            if exit_hop and exit_hop.get("ip"):
-                ip = exit_hop["ip"]
-                if not connected:
-                    connected = True
-                    reason = "cm_exit_ip"
-        except Exception:
+            response = subprocess.run(
+                ["curl", "--disable", "--silent", "--show-error", "--fail", "--max-time", "8",
+                 "--noproxy", "", "--socks5-hostname", "127.0.0.1:9050", ANYONE_CHECK_URL],
+                capture_output=True, text=True, timeout=10, check=True,
+            )
+            data = json.loads(response.stdout)
+            if isinstance(data, dict) and isinstance(data.get("IsAnon"), bool):
+                address = str(ipaddress.ip_address(data["IP"]))
+                result.update(connected=data["IsAnon"], ip=address,
+                              reason="verified" if data["IsAnon"] else "not_connected")
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
             pass
+        result["ts"] = time.monotonic()
+        _proof_cache.update(result)
+        return result
 
-    _anyone_cache.update({"ts": now, "connected": bool(connected), "ip": ip, "reason": reason})
-    return _anyone_cache
 
-# ──────────────────────────────────────────────
-# Kill switch helpers
-# ──────────────────────────────────────────────
-def _killswitch_get():
-    try:
-        out = subprocess.check_output(["sudo", KILLSWITCH_SCRIPT, "status"], stderr=subprocess.STDOUT, text=True).strip()
-        return (out.upper() == "ON")
-    except Exception:
-        return False
-
-def _killswitch_set(enabled: bool):
-    cmd = "on" if enabled else "off"
-    out = subprocess.check_output(["sudo", KILLSWITCH_SCRIPT, cmd], stderr=subprocess.STDOUT, text=True).strip()
-    return (out.upper() == "ON")
-
-# ──────────────────────────────────────────────
-# UI (kept compact; JS polls Node + proof + traffic)
-# ──────────────────────────────────────────────
 HTML = r"""
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Anyone Privacy Stick</title>
-<link href="https://fonts.googleapis.com/css2?family=Mona+Sans:wght@200..900&display=swap" rel="stylesheet">
+<meta name="csrf-token" content="{{ csrf_token }}">
 <style>
   :root { --primary:#0280AF; --secondary:#03BDC5; --gradient:linear-gradient(90deg,#0280AF 0%,#03BDC5 100%); --bg:#0b1116; --card:#151b23; --text:#FFF; --dim:#8b949e; --border:#30363d; }
   * { box-sizing:border-box; }
@@ -519,7 +384,7 @@ HTML = r"""
   <div class="card" style="border-color: rgba(248,81,73,0.55); background: rgba(248,81,73,0.10);">
     <h3 style="color:#ff8a84;">Mode switch failed</h3>
     <div class="muted" style="color:#ffb4b0; font-weight:800;">
-      Enable Privacy did not complete successfully. Your routing was not changed.
+      The mode change failed. Check the routing status below.
       Please check Wi-Fi / anon bootstrap and try again.
     </div>
     <div class="muted" style="margin-top:8px;">Details: <span class="mono">{{ mode_error }}</span></div>
@@ -650,22 +515,29 @@ HTML = r"""
       <div class="mode-box {{ 'privacy' if privacy else 'normal' }}">
         <div class="mode-icon">{{ '🔒' if privacy else '🌐' }}</div>
         <div style="min-width:0;">
-          <div class="mode-title">{{ 'PRIVACY MODE — ACTIVE' if privacy else 'NORMAL MODE — ACTIVE' }}</div>
+          <div class="mode-title">{{ 'Traffic blocked' if routing == 'BLOCKED' else 'Privacy mode active' if privacy else 'Normal mode active' }}</div>
           <div class="mode-sub">
-            {{ 'All client traffic is routed through Anyone (transparent proxy).' if privacy else 'Traffic goes directly to the internet (no Anyone routing).' }}
+            {{ 'USB internet traffic is blocked.' if routing == 'BLOCKED' else 'Client TCP uses the Anyone tunnel.' if privacy else 'Client traffic goes directly to the internet.' }}
           </div>
           <div class="mode-route">
-            {{ 'ROUTING: VIA ANYONE' if privacy else 'ROUTING: DIRECT' }}
+            Routing: {{ routing }}
           </div>
         </div>
       </div>
 
-      <form action="/mode/{{ 'normal' if privacy else 'privacy' }}" method="post">
+      <form action="/mode/{{ 'normal' if desired == 'privacy' else 'privacy' }}" method="post">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <button class="{{ 'btn-secondary' if privacy else 'btn-primary' }}">
-          {{ 'Switch to Normal (disable privacy)' if privacy else 'Enable Privacy (route via Anyone)' }}
+          {{ 'Switch to Normal (disable privacy)' if desired == 'privacy' else 'Enable Privacy (route via Anyone)' }}
         </button>
       </form>
 
+      {% if desired == 'privacy' and not privacy %}
+      <form action="/mode/privacy" method="post">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button class="btn-primary">Retry Privacy</button>
+      </form>
+      {% endif %}
       <div class="helper-text" style="margin-top:10px;">
         Mode affects routing. Kill Switch is separate and can block all egress in both modes.
       </div>
@@ -745,7 +617,7 @@ window.addEventListener('error', (e)=>{
 
 
 function flag(cc) {
-  if (!cc || cc.length !== 2) return '—';
+  if (typeof cc !== 'string' || !/^[a-z]{2}$/i.test(cc)) return '—';
   return String.fromCodePoint(...[...cc.toUpperCase()].map(c => 0x1F1E6 + c.charCodeAt(0) - 65));
 }
 
@@ -764,10 +636,11 @@ async function jpost(url, body, ms=3500){
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), ms);
   try{
-    const r = await fetch(url, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body||{}), signal: ctl.signal });
+    const r = await fetch(url, { method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':document.querySelector('meta[name="csrf-token"]').content}, body: JSON.stringify(body||{}), signal: ctl.signal });
     const txt = await r.text();
-    if(!r.ok) throw new Error('HTTP ' + r.status);
-    return txt ? JSON.parse(txt) : {};
+    const data = txt && r.headers.get('Content-Type')?.includes('application/json') ? JSON.parse(txt) : {};
+    if(!r.ok || data.ok === false) throw new Error(data.error || data.status || ('HTTP ' + r.status));
+    return data;
   } finally { clearTimeout(t); }
 }
 
@@ -835,7 +708,6 @@ async function waitForCircuitChange(prevKey, timeoutMs=15000){
 let __connPulseTimer = null;
 let __lastCircuitViewKey = '';
 let __uiSwitchingUntil = 0; // ms timestamp
-let __uiConnectedArmed = false; // becomes true only after a successful rebuild/ready state
 
 
 function stopConnProgressPulse(){
@@ -893,15 +765,12 @@ function updateConn(st){
     return; // keep progress controlled by ramp
   }
 
-  if (st && st.ok){
-    // If we're not switching and CM is reachable, arm CONNECTED (avoids endless 'SWITCHING' after page reload)
-    if (!__uiConnectedArmed){
-      __uiConnectedArmed = true;
-    }
-    badge.className = 'conn-badge connected';
-    label.textContent = 'CONNECTED';
-    bar.style.width = '100%';
-    summ.textContent = 'Circuit manager online';
+  if (st?.ok) {
+    const ready = st.ready === true;
+    badge.className = ready ? 'conn-badge connected' : 'conn-badge bootstrapping';
+    label.textContent = ready ? 'CIRCUIT READY' : 'WAITING';
+    bar.style.width = ready ? '100%' : '0%';
+    summ.textContent = ready ? 'Circuit manager has a usable circuit' : 'Waiting for a usable circuit';
     return;
   }
 
@@ -909,6 +778,10 @@ function updateConn(st){
   label.textContent = 'ERROR';
   bar.style.width = '0%';
   summ.textContent = st?.error || 'circuit manager unreachable';
+}
+
+function escapeHtml(value){
+  return String(value).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 }
 
 function renderCircuit(hops){
@@ -933,15 +806,7 @@ function renderCircuit(hops){
     return;
   }
 
-  // UI semantics:
-  // 2-hop => show first + last (entry/exit), even if backend returns 3 relays
-  let view = hops;
-  if (hc === 2 && hops.length >= 2){
-    view = [hops[0], hops[hops.length - 1]];
-  } else if (hc === 3 && hops.length >= 3){
-    view = [hops[0], hops[1], hops[hops.length - 1]];
-  }
-
+  const view = hops;
   let html = '<div class="circuit-chain">';
   view.forEach((hop,i)=>{
     if(i>0) html += '<div class="circuit-arrow">➜</div>';
@@ -951,9 +816,9 @@ function renderCircuit(hops){
     html += '<div class="circuit-node' + (role === 'exit' ? ' active-node' : '') + '">'
       + '<div class="node-role">' + role + '</div>'
       + '<div class="node-flag">' + flag(cc) + '</div>'
-      + '<div class="node-name">' + (hop.nickname || '—') + '</div>'
-      + '<div class="node-ip mono">' + (hop.ip || '—') + '</div>'
-      + '<div class="node-country">' + (hop.country_name || cc || '—') + '</div>'
+      + '<div class="node-name">' + escapeHtml(hop.nickname || '—') + '</div>'
+      + '<div class="node-ip mono">' + escapeHtml(hop.ip || '—') + '</div>'
+      + '<div class="node-country">' + escapeHtml(hop.country_name || cc || '—') + '</div>'
       + '</div>';
   });
   html += '</div>';
@@ -999,19 +864,19 @@ function renderAllCircuits(list){
     if(!hops.length) return;
     out += '<div style="padding:10px;border:1px solid var(--border);border-radius:10px;background:rgba(255,255,255,0.02);margin-bottom:10px">';
     out += '<div class="row" style="margin-bottom:8px">'
-         + '<div class="muted mono">Circuit ' + (c.id||'?') + '</div>'
-         + '<div class="muted">Age: <b id="age-' + c.id + '" style="color:var(--text)">' + fmtAge(c.age_seconds) + '</b></div>'
+         + '<div class="muted mono">Circuit ' + escapeHtml(c.id||'?') + '</div>'
+         + '<div class="muted">Age: <b id="age-' + escapeHtml(c.id) + '" style="color:var(--text)">' + fmtAge(c.age_seconds) + '</b></div>'
          + '</div>';
     out += '<div class="circuit-chain">';
     hops.forEach((hop,i)=>{
       if(i>0) out += '<div class="circuit-arrow">➜</div>';
       const cc = hop.country_code || '';
       out += '<div class="circuit-node' + (hop.role === 'exit' ? ' active-node' : '') + '">'
-        + '<div class="node-role">' + (hop.role || '') + '</div>'
+        + '<div class="node-role">' + escapeHtml(hop.role || '') + '</div>'
         + '<div class="node-flag">' + flag(cc) + '</div>'
-        + '<div class="node-name">' + (hop.nickname || '—') + '</div>'
-        + '<div class="node-ip mono">' + (hop.ip || '—') + '</div>'
-        + '<div class="node-country">' + (hop.country_name || cc || '—') + '</div>'
+        + '<div class="node-name">' + escapeHtml(hop.nickname || '—') + '</div>'
+        + '<div class="node-ip mono">' + escapeHtml(hop.ip || '—') + '</div>'
+        + '<div class="node-country">' + escapeHtml(hop.country_name || cc || '—') + '</div>'
         + '</div>';
     });
     out += '</div></div>';
@@ -1045,14 +910,6 @@ async function refreshCircuit(){
   const now = Date.now();
   const switching = (typeof __uiSwitchingUntil === "number") && (Date.now() < __uiSwitchingUntil);
   const hc = Number(window.__hopCount || 3);
-  const wantLens = (hc === 2) ? new Set([2,3]) : new Set([3]);
-
-  // During hop switch: never show wrong-length circuit (prevents 3-hop flashing in 2-hop mode etc.)
-  if (hops.length && !wantLens.has(hops.length)){
-    renderCircuit([]); // placeholders
-    return;
-  }
-
   // Empty -> placeholders; keep last-good only when NOT switching
   if (!hops.length){
     if (!switching && window.__lastGoodHops.length && (now - window.__lastGoodTs) < 15000){
@@ -1099,7 +956,6 @@ async function setHopmode(hopCount){
   const hc = (Number(hopCount) === 2) ? 2 : 3;
 
   window.__hopCount = hc;
-  __uiConnectedArmed = false;
 
   // IMPORTANT: on hop switch, never keep last-good circuit (prevents showing 3-hop while switching to 2-hop and vice versa)
   window.__lastGoodHops = [];
@@ -1114,7 +970,7 @@ async function setHopmode(hopCount){
 
   try{
     // Backend hopmode can block while rebuilding
-    await jpost('/api/cm/hopmode', { hopCount: hc }, 22000).catch(()=>({ok:false}));
+    await jpost('/api/cm/hopmode', { hopCount: hc }, 22000);
 
     // Now wait until UI can fetch a circuit at least once (no empty)
     const t0 = Date.now();
@@ -1134,7 +990,6 @@ async function setHopmode(hopCount){
     await new Promise(r => setTimeout(r, 250));
 
     __uiSwitchingUntil = 0;
-    __uiConnectedArmed = true;
 
     await refreshStatus();
     await refreshCircuit();
@@ -1166,6 +1021,9 @@ async function updateProof(){
     } else if (connState === 'connecting') {
       if (b) b.className = 'proof-banner connecting';
       if (main) main.textContent = 'Connecting to Anyone\u2026';
+    } else if (connState === 'blocked' || connState === 'unverified') {
+      if (b) b.className = 'proof-banner disconnected';
+      if (main) main.textContent = connState === 'blocked' ? 'Traffic blocked' : 'Anyone connection unverified';
     } else if (connState === 'off') {
       if (b) b.className = 'proof-banner disconnected';
       if (main) main.textContent = 'Privacy Mode is OFF';
@@ -1174,7 +1032,7 @@ async function updateProof(){
       if (main) main.textContent = 'Not connected to Anyone';
     }
     var msg = '';
-    if (!st.privacy) msg += 'Privacy mode is OFF. ';
+    if (connState === 'off') msg += 'Privacy mode is off. ';
     if (st.privacy && st.ip) msg += 'Exit IP: ' + st.ip + '. ';
     if (sub) sub.textContent = msg.trim() || '\u2014';
   }).catch(function(){
@@ -1199,20 +1057,24 @@ async function resetTraffic(){
 
 // Kill Switch UI
 async function refreshKillSwitch(){
-  const st = await jget('/api/killswitch/status', 2000).catch(()=>({enabled:false}));
+  const state = await jget('/api/killswitch/status', 2000).catch(()=>null);
   const btn = document.getElementById('ks-btn');
   const sub = document.getElementById('ks-sub');
-  const on = !!st.enabled;
-  btn.textContent = on ? 'Kill Switch: ON' : 'Kill Switch: OFF';
-  btn.className = on ? 'btn-primary' : 'btn-secondary';
-  sub.textContent = on ? 'Egress is blocked. Only local management traffic is allowed.' : 'Blocks all non-local traffic from the Stick.';
+  btn.disabled = !state;
+  btn.textContent = state ? 'Kill Switch: ' + (state.enabled ? 'ON' : 'OFF') : 'Kill Switch: unknown';
+  btn.className = state?.enabled ? 'btn-primary' : 'btn-secondary';
+  sub.textContent = state?.enabled ? 'External traffic is blocked.' : 'Blocks external traffic while keeping USB management available.';
 }
 
 async function toggleKillSwitch(){
-  const cur = await jget('/api/killswitch/status', 2000).catch(()=>({enabled:false}));
-  const target = !cur.enabled;
-  await jpost('/api/killswitch/set', {enabled: target}, 2500).catch(()=>null);
-  await refreshKillSwitch();
+  try {
+    const state = await jget('/api/killswitch/status');
+    await jpost('/api/killswitch/set', {enabled: !state.enabled}, 12000);
+    location.reload();
+  } catch (error) {
+    alert(error.message);
+    await refreshKillSwitch();
+  }
 }
 
 // Wi‑Fi
@@ -1398,12 +1260,11 @@ async function pollModeSwitch(){
   // show switching for longer (mode switch may take > 15s on cold start)
   uiSetSwitching(true, 60000);
   try{
-    let tries = 0;
-    while (tries++ < 240){ // ~120s at 500ms
+    for (let tries = 0; tries < 610; tries++){
       const cur = await jget('/api/mode/switch', 1500).catch(()=>({running:false}));
       if (!cur || !cur.running){
         // switch finished -> reload clean URL without query params
-        window.location.href = '/';
+        window.location.href = cur && cur.error ? '/?mode_error=' + encodeURIComponent(cur.error) : '/';
         return;
       }
       await new Promise(r => setTimeout(r, 500));
@@ -1598,7 +1459,8 @@ setInterval(updateRotationCountdown, 1000);
 
 @app.route("/")
 def index():
-    return render_template_string(HTML, privacy=_privacy_mode_active(), exit_country=get_current_exit_country(), mode_error=(request.args.get("mode_error") or ""))
+    return render_template_string(HTML, **_routing_state(), csrf_token=_csrf_token(request.authorization.password),
+                                  exit_country=_exit_country_from_manager(), mode_error=request.args.get("mode_error", ""))
 
 # ---- Node circuit-manager proxy endpoints ----
 
@@ -1632,13 +1494,9 @@ def api_cm_newnym():
 
 @app.get("/api/cm/available-exits")
 def api_cm_available_exits():
-    """Proxy to circuit-manager /available-exits"""
-    import requests as _req
-    try:
-        r = _req.get(f"{CIRCUIT_MGR_BASE}/available-exits", timeout=5)
-        return (r.content, r.status_code, {"Content-Type": "application/json"})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 502
+    response = _cm_request("/available-exits", timeout=5)
+    return jsonify(response), 502 if response.get("ok") is False else 200
+
 
 @app.post("/api/cm/exit")
 def api_cm_exit():
@@ -1659,14 +1517,6 @@ def api_cm_exit():
         {"exitCountry": cc, "wait": wait, "timeoutMs": timeout_ms},
         timeout=min(8.0, (timeout_ms / 1000.0) + 1.0),
     )
-
-    # Do NOT mirror into /etc/anonrc by default — it can break explicit circuit building.
-    # If you really need legacy mirroring, set MIRROR_EXIT_TO_ANONRC=1.
-    if os.environ.get("MIRROR_EXIT_TO_ANONRC", "").strip() == "1":
-        try:
-            set_exit_country_anonrc(cc)
-        except Exception:
-            pass
 
     return jsonify(resp)
 
@@ -1720,40 +1570,28 @@ def api_traffic_reset():
 
 @app.get("/api/anyone/proof")
 def api_anyone_proof():
-    st = _anyone_proof_check()
-    privacy = _privacy_mode_active()
-
-    # Enrich with circuit-manager data
+    state = _routing_state()
+    proof = {"connected": False, "ip": "", "reason": "not_checked"}
     cm = _cm_status_cached(max_age=5.0)
-    cm_ok = isinstance(cm, dict) and cm.get("ok", False)
-    bootstrapping = bool(cm.get("bootstrapping")) if cm_ok else False
-    circuit_count = int(cm.get("circuitsCached", 0)) if cm_ok else 0
-    country = cm.get("observed", {}).get("exitCountry") if cm_ok else None
-
-    socks_connected = bool(st.get("connected"))
-
-    # Determine connection_state based on ACTUAL connectivity, not just privacy mode
-    if not privacy:
-        connection_state = "off"
-    elif socks_connected and cm_ok and circuit_count > 0 and not bootstrapping:
-        connection_state = "connected"
-    elif cm_ok and bootstrapping:
-        connection_state = "connecting"
-    elif cm_ok and circuit_count == 0:
-        connection_state = "connecting"
+    count = int(cm.get("circuitsCached") or 0)
+    if state["routing"] == "BLOCKED":
+        display = "blocked"
+    elif state["routing"] == "DIRECT":
+        display = "off"
     else:
-        connection_state = "disconnected"
+        proof = _anyone_proof_check()
+        if proof["reason"] == "not_connected":
+            display = "disconnected"
+        elif not cm.get("ok") or proof["reason"] == "unverified":
+            display = "unverified"
+        elif cm.get("ready") is not True or cm.get("bootstrapping") or count == 0:
+            display = "connecting"
+        else:
+            display = "connected" if proof["connected"] else "disconnected"
+    return jsonify({**proof, **state, "cm_ok": bool(cm.get("ok")), "circuit_count": count,
+                    "country": (cm.get("observed") or {}).get("exitCountry"),
+                    "connection_state": display, "display_connected": display == "connected"})
 
-    st2 = dict(st)
-    st2.update({
-        "privacy": bool(privacy),
-        "cm_ok": cm_ok,
-        "circuit_count": circuit_count,
-        "country": country,
-        "connection_state": connection_state,
-        "display_connected": bool(privacy) and socks_connected and cm_ok and circuit_count > 0,
-    })
-    return jsonify(st2), 200
 
 @app.get("/api/exit/current")
 def api_exit_current():
@@ -1762,45 +1600,40 @@ def api_exit_current():
 # ---- Kill switch ----
 @app.get("/api/killswitch/status")
 def api_killswitch_status():
-    return jsonify({"enabled": _killswitch_get()}), 200
+    return jsonify(enabled=_routing_state()["killswitch"])
+
 
 @app.post("/api/killswitch/set")
 def api_killswitch_set():
-    d = request.get_json(silent=True) or {}
-    enabled = bool(d.get("enabled"))
-    state = _killswitch_set(enabled)
-    return jsonify({"enabled": state}), 200
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or type(data.get("enabled")) is not bool:
+        abort(400, "enabled must be a boolean")
+    try:
+        _run_helper("killswitch-on" if data["enabled"] else "killswitch-off")
+    except (OSError, subprocess.SubprocessError):
+        return jsonify(error="Could not change kill switch"), 503
+    return jsonify(enabled=_routing_state()["killswitch"])
 
-# ---- Wi‑Fi ----
+
 @app.get("/wifi/scan")
 def w_scan():
-    raw = subprocess.check_output("nmcli -t -f SSID,ACTIVE dev wifi list", shell=True).decode("utf-8", errors="replace")
-    nets, seen = [], set()
-    for line in raw.splitlines():
-        if not line.strip():
-            continue
-        ssid, *rest = line.split(":", 1)
-        if not ssid or ssid in seen:
-            continue
-        active = (rest[0].strip() == "yes") if rest else False
-        nets.append({"ssid": ssid, "connected": active})
-        seen.add(ssid)
-    return jsonify({"networks": nets})
+    try:
+        return jsonify(json.loads(_run_helper("wifi-scan")))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return jsonify(error="Wi-Fi scan failed"), 503
+
 
 @app.post("/wifi/connect")
 def w_conn():
-    data = request.get_json(silent=True) or {}
-    ssid = str(data.get("ssid", "")).strip()
-    pw = str(data.get("password", "")).strip()
-    if not ssid:
-        return jsonify({"status": "Missing SSID"}), 400
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get("ssid"), str):
+        abort(400, "Missing SSID")
     try:
-        subprocess.run(f'nmcli dev wifi connect "{ssid}" password "{pw}"', shell=True, check=True, capture_output=True, timeout=30)
-        return jsonify({"status": "Connected!"})
-    except subprocess.CalledProcessError:
-        return jsonify({"status": "Connection failed"})
-    except subprocess.TimeoutExpired:
-        return jsonify({"status": "Timeout"})
+        _run_helper("wifi-connect", data=data)
+    except (OSError, subprocess.SubprocessError):
+        return jsonify(status="Connection failed"), 400
+    return jsonify(status="Connected!")
+
 
 # ---- Mode scripts ----
 @app.post("/mode/privacy")
@@ -1817,11 +1650,7 @@ def mode_normal():
 
 @app.get("/api/mode")
 def api_mode_get():
-    return jsonify({
-        "ok": True,
-        "privacy": bool(_privacy_mode_active()),
-        "routing": "ANYONE" if _privacy_mode_active() else "DIRECT"
-    }), 200
+    return jsonify(ok=True, **_routing_state())
 
 @app.post("/api/mode/privacy")
 def api_mode_privacy():
@@ -1838,33 +1667,8 @@ def api_mode_normal():
 
 @app.get("/api/mode/switch")
 def api_mode_switch_status():
-    st = _mode_read()
-    # If a unit is running, ask systemd for its status (best-effort)
-    unit = st.get("unit") if isinstance(st, dict) else None
-    if unit:
-        try:
-            rc = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True)
-            active = (rc.stdout or "").strip()
-            if active in ("inactive", "failed", "active"):
-                st["systemd"] = active
-            # If not active anymore, read exit code
-            if active in ("inactive", "failed"):
-                show = subprocess.run(["systemctl", "show", unit, "-p", "ExecMainStatus", "-p", "Result"], capture_output=True, text=True)
-                exec_status = None
-                result = None
-                for ln in (show.stdout or "").splitlines():
-                    if ln.startswith("ExecMainStatus="):
-                        try: exec_status = int(ln.split("=",1)[1].strip() or "0")
-                        except: exec_status = None
-                    if ln.startswith("Result="):
-                        result = ln.split("=",1)[1].strip()
-                st["exit"] = exec_status
-                st["result"] = result
-                st["running"] = False
-                _mode_write(st)
-        except Exception as e:
-            st["systemd_error"] = str(e)
-    return jsonify(st), 200
+    with _mode_lock:
+        return jsonify(dict(_mode_state))
 
 
 @app.get("/api/status")
@@ -1875,4 +1679,4 @@ def api_status():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=80, threaded=True)
+    app.run(host="192.168.7.1", port=80, threaded=True)

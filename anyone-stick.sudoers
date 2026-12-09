@@ -1,0 +1,7 @@
+Cmnd_Alias ANYONE_PORTAL = /usr/local/libexec/anyone-portal-helper wifi-scan, \
+    /usr/local/libexec/anyone-portal-helper wifi-connect, \
+    /usr/local/libexec/anyone-portal-helper mode-privacy, \
+    /usr/local/libexec/anyone-portal-helper mode-normal, \
+    /usr/local/libexec/anyone-portal-helper killswitch-on, \
+    /usr/local/libexec/anyone-portal-helper killswitch-off
+anyone-portal ALL=(root) NOPASSWD: ANYONE_PORTAL
