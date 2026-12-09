@@ -4,7 +4,7 @@ A Raspberry Pi Zero 2 W provides a USB Ethernet gateway and a local management p
 
 ## Install or upgrade
 
-Use **Raspberry Pi OS Lite 64-bit, Debian Bookworm** on a Pi Zero 2 W. The installer uses the signed ARM64 Bookworm repository for `anon`, the signed Node.js 24 repository and the SDK revision in `package-lock.json`. Use a USB data cable in the Pi's USB data port. Configure Wi-Fi and a local administrator account in Raspberry Pi Imager.
+Use **Raspberry Pi OS Lite 64-bit, Debian Bookworm** on a Pi Zero 2 W. The installer uses the signed ARM64 Bookworm repository for `anon` (0.4.10.2 or newer), the signed Node.js 24 repository and the SDK revision in `package-lock.json`. Use a USB data cable in the Pi's USB data port. Configure Wi-Fi and a local administrator account in Raspberry Pi Imager.
 
 Run these commands on the Pi from a local console or SSH session.
 
@@ -68,6 +68,9 @@ With Node.js 24, Python 3, Flask and Bash installed, run the following from the 
 ```sh
 npm ci --omit=dev --ignore-scripts
 npm run build:sdk
-node --check server.mjs
+npm test
+npm audit --omit=dev
 python3 -m unittest discover -s tests -v
 ```
+
+GitHub Actions also runs the kernel packet-flow tests with nftables and isolated Linux network namespaces.

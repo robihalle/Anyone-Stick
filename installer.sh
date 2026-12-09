@@ -58,7 +58,7 @@ save_original() {
 printf 'Installing system dependencies…\n'
 apt-get update
 apt-get install -y --no-install-recommends ca-certificates curl gnupg sudo \
-    python3 python3-flask python3-requests gunicorn network-manager dnsmasq \
+    python3 python3-dbus python3-flask python3-requests gunicorn network-manager dnsmasq \
     nftables iptables iproute2 util-linux jq
 visudo -cf "$repo/anyone-stick.sudoers"
 
@@ -158,17 +158,24 @@ for path in "${managed[@]}"; do
     fi
 done
 services=("${units[@]}" anon.service anon@default.service dnsmasq.service)
+runtime_services=()
 active_before=()
 declare -A enabled_before
 for service in "${services[@]}"; do
-    if systemctl is-active --quiet "$service"; then active_before+=("$service"); fi
     enabled_before[$service]=$(systemctl is-enabled "$service" 2>/dev/null || true)
+    # The installer only changes the gadget's unit file and boot enablement.
+    # Preserve the bound configfs device, including during recovery.
+    if [[ $service == usb-gadget.service ]]; then continue; fi
+    runtime_services+=("$service")
+    if systemctl is-active --quiet "$service"; then active_before+=("$service"); fi
 done
 
 rollback() {
     local path service state failed=0
-    for service in "${services[@]}"; do
+    for service in "${runtime_services[@]}"; do
         if systemctl is-active --quiet "$service"; then systemctl stop "$service" || failed=1; fi
+    done
+    for service in "${services[@]}"; do
         state=$(systemctl is-enabled "$service" 2>/dev/null || true)
         if [[ $state == enabled && ${enabled_before[$service]} != enabled ]]; then
             systemctl disable "$service" || failed=1

@@ -88,7 +88,7 @@ class PortalTest(unittest.TestCase):
             res = self.client.post("/wifi/connect", headers=self.post_headers, json=credentials)
             self.assertEqual(res.status_code, 200)
             run.assert_called_once_with("wifi-connect", data=credentials)
-        with patch.object(helper.subprocess, "run") as run:
+        with patch.object(helper, "connect_saved_wifi", return_value=False), patch.object(helper.subprocess, "run") as run:
             helper.wifi_connect(credentials)
             argv = run.call_args.args[0]
             self.assertIn(credentials["ssid"], argv)

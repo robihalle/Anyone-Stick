@@ -1,4 +1,4 @@
-"""Regression checks for effective Pi Zero 2 W boot settings."""
+"""Regression checks for Pi boot configuration and installer recovery."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -37,3 +37,38 @@ class BootConfigTests(unittest.TestCase):
         self.assertNotIn("dtoverlay=dwc2\n", result)
         self.assertIn("dtoverlay=dwc2,dr_mode=peripheral", last_settings)
         self.assertEqual(self.render(result), result)
+
+
+class UpgradeRollbackTests(unittest.TestCase):
+    def test_running_usb_gadget_is_never_rebound(self):
+        bash = shutil.which("bash")
+        if not bash:
+            git_bash = Path("C:/Program Files/Git/bin/bash.exe")
+            if not git_bash.is_file():
+                self.skipTest("Bash is required for the installer rollback test")
+            bash = str(git_bash)
+
+        # Execute the installer's actual systemd snapshot and recovery code.
+        # All service operations are recorded locally and the file list is empty.
+        script = (ROOT / "installer.sh").read_text(encoding="utf-8")
+        state = script[script.index('services=("${units[@]}"'):script.index("transaction=true")]
+        fixture = """
+set -eu
+units=(usb-gadget.service anyone-stick.service)
+managed=()
+systemctl() {
+    case "$1" in
+        is-active) [[ "$3" == usb-gadget.service || "$3" == anyone-stick.service ]];;
+        is-enabled) echo enabled;;
+        *) echo "$*";;
+    esac
+}
+nmcli() { :; }
+"""
+        result = subprocess.run([bash, "-s"], input=fixture + state + "\nrollback\n",
+                                text=True, capture_output=True, check=True)
+        actions = result.stdout.splitlines()
+        self.assertIn("stop anyone-stick.service", actions)
+        self.assertIn("start anyone-stick.service", actions)
+        self.assertTrue(all("usb-gadget.service" not in a for a in actions
+                            if a.startswith(("stop ", "start ", "restart "))))

@@ -39,7 +39,8 @@ main() {
         anyone-stick-privacy-restore.service anyone-stick-circuit-manager.service \
         anyone-stick.service anon@default.service
     hostnamectl set-hostname anyone-stick
-    rm -f -- /etc/anyone-stick/portal-password
+    rm -f -- /etc/anyone-stick/portal-password \
+        /var/backups/anyone-stick/upgrade.*/files/etc/anyone-stick/portal-password
     rm -f -- /root/.bash_history /home/*/.bash_history
     rm -f -- /var/log/*.log /root/.anon/cached-* /var/lib/anon/cached-*
     journalctl --rotate
